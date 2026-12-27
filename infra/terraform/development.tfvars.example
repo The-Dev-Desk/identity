@@ -22,5 +22,19 @@ container_apps_subnet_id = "YOUR_EXISTING_CONTAINER_APPS_SUBNET_RESOURCE_ID"
 # manage_external_development_sql_network_rule = false
 
 # Optional resource_names overrides let an adoption plan match existing names.
+# For new resources, the following type-prefixed names illustrate ownership;
+# replace the example suffix and check Azure naming rules and global availability.
+# Here "database" names the SQL server; database_name above names the database.
+# Overrides do not import resources. Changing existing names can cause replacement.
+# resource_names = {
+#   workspace   = "log-example-identity-dev-001"
+#   vault       = "kv-example-identity-dev"
+#   database    = "sql-example-identity-dev-001"
+#   environment = "cae-example-accounts-dev-001"
+#   api         = "id-example-identity-api-dev-001"
+#   web         = "id-example-accounts-web-dev-001"
+#   api_app     = "ca-example-identity-api-dev-001"
+#   web_app     = "ca-example-accounts-web-dev-001"
+# }
 # app_images, development_registry, worker, iam, migration, and other features
 # are omitted until their prerequisites and secrets have been provisioned.
