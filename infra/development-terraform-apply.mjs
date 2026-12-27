@@ -6,7 +6,7 @@ import {
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  execute, hash, prepareInputs, requireEnvironment, roots, stateBackendComponents, stateBackendGroupComponents,
+  createDevelopmentImageOverride, execute, hash, prepareInputs, requireEnvironment, roots, stateBackendComponents, stateBackendGroupComponents,
   upload, validateEnvironmentInputs, verifyGuards, verifyPrivateContainer,
 } from './development-terraform-plan.mjs';
 
@@ -128,6 +128,53 @@ export async function verifyEnvironmentAvailability(env, runner, log, status) {
   }
 }
 
+export function verifyDevelopmentImages(plan, env, runner, log) {
+  if (env.COMPONENT !== 'identity') return;
+  const addresses = new Set([
+    'azurerm_container_app.api[0]', 'azurerm_container_app.web[0]', 'azurerm_container_app.worker[0]',
+  ]);
+  const seen = new Set();
+  for (const resource of plan.resource_changes) {
+    if (resource.type !== 'azurerm_container_app' || resource.mode === 'data') continue;
+    if (resource.mode !== 'managed') throw new Error('The saved Container App plan has an invalid resource mode.');
+    if (!addresses.has(resource.address) || seen.has(resource.address)) {
+      throw new Error('The saved plan contains an unexpected development Container App.');
+    }
+    seen.add(resource.address);
+    const before = resource.change.before;
+    if (before == null && resource.change.actions.length === 1 && resource.change.actions[0] === 'create') continue;
+    const id = before?.id;
+    const pattern = new RegExp(`^/subscriptions/${env.ARM_SUBSCRIPTION_ID}/resourceGroups/[^/]+/providers/Microsoft\\.App/containerApps/[^/]+$`, 'i');
+    const containers = before?.template?.[0]?.container;
+    if (typeof id !== 'string' || !pattern.test(id) || !Array.isArray(containers) || containers.length !== 1 ||
+        typeof containers[0].name !== 'string' || !containers[0].name ||
+        typeof containers[0].image !== 'string' || !containers[0].image) {
+      throw new Error('The saved plan does not contain a verifiable existing Container App image.');
+    }
+    if (resource.change.actions.includes('update') || resource.change.actions.includes('create')) {
+      const after = resource.change.after?.template?.[0]?.container;
+      if (!Array.isArray(after) || after.length !== 1 ||
+          after[0]?.name !== containers[0].name || after[0]?.image !== containers[0].image) {
+        throw new Error('The saved plan would change an existing development Container App image.');
+      }
+    }
+    const output = execute('az', [
+      'containerapp', 'show', '--ids', id, '--query', 'properties.template.containers[].{name:name,image:image}',
+      '--output', 'json', '--only-show-errors',
+    ], { env }, log, runner);
+    let current;
+    try {
+      current = JSON.parse(output);
+    } catch {
+      throw new Error('The current Container App image response is invalid.');
+    }
+    if (!Array.isArray(current) || current.length !== 1 ||
+        current[0]?.name !== containers[0].name || current[0]?.image !== containers[0].image) {
+      throw new Error('A development Container App image changed after planning; create and review a new plan.');
+    }
+  }
+}
+
 export async function runApply(env = process.env, runner = spawnSync, status = azureStatus) {
   requireEnvironment(env, [
     'COMPONENT', 'CAPACITY_MODE', 'SOURCE_REPOSITORY', 'SOURCE_COMMIT', 'WORKFLOW_COMMIT', 'WORKFLOW_TOKEN',
@@ -155,6 +202,7 @@ export async function runApply(env = process.env, runner = spawnSync, status = a
   const prefix = `${env.COMPONENT}/${env.APPROVED_PLAN_RUN}`;
   const diagnostic = `${env.COMPONENT}/${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}-apply-diagnostic.txt`;
   let importCreated = false;
+  let overrideFile = null;
   let diagnosticsSafe = false;
   writeFileSync(log, '', { mode: 0o600 });
   try {
@@ -175,6 +223,7 @@ export async function runApply(env = process.env, runner = spawnSync, status = a
     const contents = { plan: readFileSync(binary), text: readFileSync(text), metadata: readFileSync(metadataFile) };
     const metadata = JSON.parse(contents.metadata.toString('utf8'));
     validateBinding(env, metadata, contents, prepared, readFileSync(path.join(root, '.terraform.lock.hcl')), created);
+    overrideFile = createDevelopmentImageOverride(env.COMPONENT, source, root);
     writeFileSync(importFile, JSON.stringify(prepared.imports), { mode: 0o600, flag: 'wx' });
     importCreated = true;
     const tf = (args) => execute('terraform', [`-chdir=${root}`, ...args], { env }, log, runner);
@@ -195,9 +244,11 @@ export async function runApply(env = process.env, runner = spawnSync, status = a
     if (hash(show('-no-color')) !== metadata.textSha256) {
       throw new Error('The reviewed text does not match the saved plan.');
     }
-    validatePlanChanges(JSON.parse(show('-json')), env.COMPONENT);
+    const plan = JSON.parse(show('-json'));
+    validatePlanChanges(plan, env.COMPONENT);
     await verifyEnvironmentAvailability(env, runner, log, status);
     verifyGuards(env, source, 'development-terraform-apply', log, runner);
+    verifyDevelopmentImages(plan, env, runner, log);
     tf(['apply', '-input=false', '-lock-timeout=5m', '-no-color', binary]);
     console.log('The reviewed saved plan was applied. Verify workload health separately.');
   } catch (error) {
@@ -215,6 +266,7 @@ export async function runApply(env = process.env, runner = spawnSync, status = a
     process.exitCode = 1;
   } finally {
     if (importCreated) rmSync(importFile);
+    if (overrideFile) rmSync(overrideFile);
     for (const file of [binary, text, metadataFile, log]) {
       if (existsSync(file)) rmSync(file);
     }
