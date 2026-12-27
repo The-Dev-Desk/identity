@@ -84,8 +84,11 @@ between Identity and Billing.
    runtime proxy provisions Billing or changes Billing's authorization and
    MFA requirements.
 
-Identity exports the API ingress hostname as `api_ingress_fqdn` when the API is
-deployed. To retrieve it directly from the Azure Container App instead:
+After a reviewed Terraform apply using a configuration that includes it,
+Identity exports the API ingress hostname as `api_ingress_fqdn`; it is null
+when application workloads are not configured. Existing state may not contain
+the new output until such an apply. To retrieve the hostname directly from the
+Azure Container App instead:
 
 ```powershell
 az containerapp show --resource-group $group --name $apiApp --query properties.configuration.ingress.fqdn --output tsv
