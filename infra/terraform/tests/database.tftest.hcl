@@ -2604,6 +2604,29 @@ run "legacy_managed_database" {
   }
 }
 
+run "legacy_sql_server" {
+  command   = apply
+  state_key = "legacy-sql-server"
+
+  module {
+    source = "./tests/fixtures/legacy_sql_server"
+  }
+}
+
+run "managed_sql_server_state_moves_without_replacement" {
+  command   = plan
+  state_key = "legacy-sql-server"
+
+  variables {
+    environment = "development"
+  }
+
+  assert {
+    condition     = azurerm_mssql_server.database[0].id == run.legacy_sql_server.id
+    error_message = "The existing managed server must move to its indexed address without replacement."
+  }
+}
+
 run "managed_database_state_moves_without_replacement" {
   command   = plan
   state_key = "legacy-database"
