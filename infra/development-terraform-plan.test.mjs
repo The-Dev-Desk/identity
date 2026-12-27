@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, w
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { hash, latestSourceRun, prepareInputs, runPlan, selectPrivateInputs, validateProtection, validateSource, validateSourceJobs, verifyGuards, verifyUnusedStateKey } from './development-terraform-plan.mjs';
+import { hash, latestSourceRun, prepareInputs, runPlan, validateProtection, validateSource, validateSourceJobs, verifyGuards, verifyUnusedStateKey } from './development-terraform-plan.mjs';
 
 const subscription = '11111111-2222-3333-4444-555555555555';
 const commit = 'a'.repeat(40);
@@ -33,64 +33,6 @@ test('prepares development inputs and declarative imports', () => {
   assert.equal(result.variables.subscription_id, subscription);
   assert.equal(result.imports.import[0].to, 'azurerm_user_assigned_identity.runtime["api"]');
   assert.equal(result.imports.import[0].id, imports[0].id);
-});
-
-test('selects staged Identity inputs without replacing or falling back to existing inputs', () => {
-  const env = {
-    COMPONENT: 'identity',
-    PRIVATE_TFVARS: '{"original":true}',
-    PRIVATE_IMPORTS: '[]',
-    IDENTITY_STAGED_TFVARS: '{"staged":true}',
-    IDENTITY_STAGED_IMPORTS: '[]',
-  };
-  assert.deepEqual(selectPrivateInputs(env), [env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS]);
-  assert.deepEqual(selectPrivateInputs({ ...env, IDENTITY_INPUT_PROFILE: 'staged' }), [env.IDENTITY_STAGED_TFVARS, env.IDENTITY_STAGED_IMPORTS]);
-  assert.throws(() => selectPrivateInputs({ ...env, IDENTITY_INPUT_PROFILE: 'other' }));
-  assert.throws(() => selectPrivateInputs({ ...env, IDENTITY_INPUT_PROFILE: 'staged', IDENTITY_STAGED_TFVARS: '' }));
-  assert.throws(() => selectPrivateInputs({ ...env, IDENTITY_INPUT_PROFILE: 'staged', IDENTITY_STAGED_IMPORTS: '' }));
-  assert.deepEqual(selectPrivateInputs({ ...env, COMPONENT: 'billing', IDENTITY_INPUT_PROFILE: 'staged' }), [env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS]);
-});
-
-test('selects independent Identity migration inputs and fails closed if incomplete', () => {
-  const env = {
-    COMPONENT: 'identity',
-    IDENTITY_INPUT_PROFILE: 'migration',
-    PRIVATE_TFVARS: '{"original":true}',
-    PRIVATE_IMPORTS: '[]',
-    IDENTITY_STAGED_TFVARS: '{"staged":true}',
-    IDENTITY_STAGED_IMPORTS: '[]',
-    IDENTITY_MIGRATION_TFVARS: '{"migration":true}',
-    IDENTITY_MIGRATION_IMPORTS: '[]',
-  };
-  assert.deepEqual(selectPrivateInputs(env), [env.IDENTITY_MIGRATION_TFVARS, env.IDENTITY_MIGRATION_IMPORTS]);
-  assert.throws(() => selectPrivateInputs({ ...env, IDENTITY_MIGRATION_TFVARS: '' }));
-  assert.throws(() => selectPrivateInputs({ ...env, IDENTITY_MIGRATION_IMPORTS: '' }));
-  assert.deepEqual(selectPrivateInputs({ ...env, COMPONENT: 'billing' }), [env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS]);
-});
-
-test('selects only Billing staged inputs and fails closed on incomplete profiles', () => {
-  const env = {
-    COMPONENT: 'billing',
-    PRIVATE_TFVARS: '{"original":true}',
-    PRIVATE_IMPORTS: '[]',
-    IDENTITY_INPUT_PROFILE: 'staged',
-    IDENTITY_STAGED_TFVARS: '{"identity":true}',
-    IDENTITY_STAGED_IMPORTS: '[]',
-    BILLING_INPUT_PROFILE: 'staged',
-    BILLING_STAGED_TFVARS: '{"billing":true}',
-    BILLING_STAGED_IMPORTS: '[]',
-    BILLING_MIGRATION_TFVARS: '{"migration":true}',
-    BILLING_MIGRATION_IMPORTS: '[{"migration":true}]',
-  };
-  assert.deepEqual(selectPrivateInputs(env), [env.BILLING_STAGED_TFVARS, env.BILLING_STAGED_IMPORTS]);
-  assert.deepEqual(selectPrivateInputs({ ...env, BILLING_INPUT_PROFILE: 'migration' }), [env.BILLING_MIGRATION_TFVARS, env.BILLING_MIGRATION_IMPORTS]);
-  assert.throws(() => selectPrivateInputs({ ...env, BILLING_INPUT_PROFILE: 'migration', BILLING_MIGRATION_TFVARS: '' }));
-  assert.throws(() => selectPrivateInputs({ ...env, BILLING_INPUT_PROFILE: 'migration', BILLING_MIGRATION_IMPORTS: '' }));
-  assert.deepEqual(selectPrivateInputs({ ...env, BILLING_INPUT_PROFILE: '' }), [env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS]);
-  assert.throws(() => selectPrivateInputs({ ...env, BILLING_INPUT_PROFILE: 'other' }));
-  assert.throws(() => selectPrivateInputs({ ...env, BILLING_STAGED_TFVARS: '' }));
-  assert.throws(() => selectPrivateInputs({ ...env, BILLING_STAGED_IMPORTS: '' }));
-  assert.deepEqual(selectPrivateInputs({ ...env, COMPONENT: 'foundation' }), [env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS]);
 });
 
 test('rejects invalid inputs without including their contents in errors', () => {
@@ -375,16 +317,11 @@ test('exposes private Terraform inputs only to the plan or apply step', () => {
     assert.ok(steps, `${name} workflow must have steps`);
     const step = steps.split(name === 'plan' ? '      - name: Create restricted plan' : '      - name: Apply exact reviewed plan')[1];
     assert.ok(step, `${name} workflow must have its Terraform step`);
-    for (const variable of ['WORKFLOW_TOKEN', 'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID', 'STATE_ACCOUNT', 'PLAN_ACCOUNT', 'PRIVATE_TFVARS', 'PRIVATE_IMPORTS', 'IDENTITY_INPUT_PROFILE', 'IDENTITY_STAGED_TFVARS', 'IDENTITY_STAGED_IMPORTS', 'IDENTITY_MIGRATION_TFVARS', 'IDENTITY_MIGRATION_IMPORTS', 'BILLING_INPUT_PROFILE', 'BILLING_STAGED_TFVARS', 'BILLING_STAGED_IMPORTS', 'BILLING_MIGRATION_TFVARS', 'BILLING_MIGRATION_IMPORTS', 'EXPECTED_ENVIRONMENT_ID']) {
+    for (const variable of ['WORKFLOW_TOKEN', 'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID', 'STATE_ACCOUNT', 'PLAN_ACCOUNT', 'PRIVATE_TFVARS', 'PRIVATE_IMPORTS', 'EXPECTED_ENVIRONMENT_ID']) {
       assert.doesNotMatch(job, new RegExp(`^      ${variable}:`, 'm'));
       assert.match(step, new RegExp(`^          ${variable}:`, 'm'));
     }
-    for (const [variable, source] of [['BILLING_INPUT_PROFILE', 'vars.BILLING_INPUT_PROFILE'], ['BILLING_STAGED_TFVARS', 'secrets.BILLING_STAGED_TFVARS'], ['BILLING_STAGED_IMPORTS', 'secrets.BILLING_STAGED_IMPORTS'], ['BILLING_MIGRATION_TFVARS', 'secrets.BILLING_MIGRATION_TFVARS'], ['BILLING_MIGRATION_IMPORTS', 'secrets.BILLING_MIGRATION_IMPORTS']]) {
-      assert.ok(step.includes(`${variable}: \${{ inputs.component == 'billing' && ${source} || '' }}`));
-    }
-    for (const suffix of ['TFVARS', 'IMPORTS']) {
-      assert.ok(step.includes(`IDENTITY_MIGRATION_${suffix}: \${{ inputs.component == 'identity' && secrets.IDENTITY_MIGRATION_${suffix} || '' }}`));
-    }
+    assert.doesNotMatch(workflow, /INPUT_PROFILE/);
   }
 });
 
@@ -394,7 +331,8 @@ test('does not fall back to another component when private settings are missing'
     for (const [variable, suffix] of [['STATE_KEY', 'STATE_KEY'], ['PRIVATE_TFVARS', 'TFVARS'], ['PRIVATE_IMPORTS', 'IMPORTS']]) {
       const line = workflow.split(/\r?\n/).find((value) => value.trimStart().startsWith(`${variable}:`));
       assert.ok(line, `${name} workflow must provide ${variable}`);
-      for (const [component, prefix] of [['state-backend-group', 'STATE_BACKEND_GROUP'], ['state-backend', 'STATE_BACKEND'], ['state-recovery-group', 'STATE_RECOVERY_GROUP'], ['state-recovery', 'STATE_RECOVERY'], ['foundation', 'FOUNDATION'], ['accounts', 'ACCOUNTS'], ['billing', 'BILLING'], ['identity', 'IDENTITY']]) {
+      for (const [component, base] of [['state-backend-group', 'STATE_BACKEND_GROUP'], ['state-backend', 'STATE_BACKEND'], ['state-recovery-group', 'STATE_RECOVERY_GROUP'], ['state-recovery', 'STATE_RECOVERY'], ['foundation', 'FOUNDATION'], ['accounts', 'ACCOUNTS'], ['billing', 'BILLING'], ['identity', 'IDENTITY']]) {
+        const prefix = suffix === 'STATE_KEY' ? base : component === 'billing' ? 'BILLING_MIGRATION' : component === 'identity' ? 'IDENTITY_STAGED' : base;
         assert.ok(line.includes(`inputs.component == '${component}' && secrets.${prefix}_${suffix}`));
       }
       assert.match(line, /\|\| '' \}\}$/);
@@ -403,8 +341,19 @@ test('does not fall back to another component when private settings are missing'
       const line = workflow.split(/\r?\n/).find((value) => value.trimStart().startsWith(`${variable}:`));
       assert.ok(line?.includes(`inputs.component == 'identity' && ${identityValue} || ''`));
       const suffix = variable === 'SOURCE_REPOSITORY' ? 'SOURCE_REPOSITORY' : 'SOURCE_COMMIT';
-      assert.ok(line?.includes(`inputs.component == 'billing' && (vars.BILLING_INPUT_PROFILE == 'migration' && secrets.BILLING_MIGRATION_${suffix} || vars.BILLING_INPUT_PROFILE == 'staged' && secrets.BILLING_STAGED_${suffix} || vars.BILLING_INPUT_PROFILE == '' && secrets.BILLING_${suffix})`));
+      assert.ok(line?.includes(`inputs.component == 'billing' && secrets.BILLING_MIGRATION_${suffix} ||`));
     }
+  }
+});
+
+test('rejects missing private inputs before planning', () => {
+  const f = fixture();
+  try {
+    for (const name of ['PRIVATE_TFVARS', 'PRIVATE_IMPORTS']) {
+      assert.throws(() => runPlan({ ...f.env, [name]: '' }), new RegExp(`Missing required plan configuration: ${name}`));
+    }
+  } finally {
+    f.cleanup();
   }
 });
 
@@ -428,18 +377,8 @@ test('capacity workflow invokes the protected plan before the bound apply', () =
   }
 });
 
-for (const profile of ['', 'staged', 'migration']) test(`uploads only restricted plan files using ${profile || 'original'} inputs and cleans temporary inputs`, () => {
+test('uploads only restricted plan files and cleans temporary inputs', () => {
   const f = fixture();
-  if (profile) {
-    const prefix = `IDENTITY_${profile.toUpperCase()}`;
-    Object.assign(f.env, {
-      IDENTITY_INPUT_PROFILE: profile,
-      [`${prefix}_TFVARS`]: f.env.PRIVATE_TFVARS,
-      [`${prefix}_IMPORTS`]: f.env.PRIVATE_IMPORTS,
-      PRIVATE_TFVARS: '',
-      PRIVATE_IMPORTS: '',
-    });
-  }
   const uploads = new Map();
   const commands = [];
   const runner = (command, args) => {

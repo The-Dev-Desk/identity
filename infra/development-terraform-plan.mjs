@@ -40,22 +40,6 @@ const requiredChecks = {
   },
 };
 
-export function selectPrivateInputs(env) {
-  const prefix = env.COMPONENT === 'identity' ? 'IDENTITY' : env.COMPONENT === 'billing' ? 'BILLING' : null;
-  if (!prefix || !env[`${prefix}_INPUT_PROFILE`]) {
-    return [env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS];
-  }
-  const profile = env[`${prefix}_INPUT_PROFILE`];
-  const selected = profile === 'staged' ? `${prefix}_STAGED` :
-    profile === 'migration' ? `${prefix}_MIGRATION` : null;
-  const variables = selected && env[`${selected}_TFVARS`];
-  const imports = selected && env[`${selected}_IMPORTS`];
-  if (!selected || !variables || !imports) {
-    throw new Error('The selected input profile or private inputs are invalid.');
-  }
-  return [variables, imports];
-}
-
 export function prepareInputs(component, subscription, variablesJson, importsJson, capacityMode) {
   if (!Object.hasOwn(roots, component) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(subscription)) {
     throw new Error('Invalid component or subscription configuration.');
@@ -279,8 +263,7 @@ export function verifyGuards(env, source, environmentName, log, runner) {
 }
 
 export function runPlan(env = process.env, runner = spawnSync) {
-  const [variables, imports] = selectPrivateInputs(env);
-  requireEnvironment({ ...env, PRIVATE_TFVARS: variables, PRIVATE_IMPORTS: imports }, [
+  requireEnvironment(env, [
     'COMPONENT', 'CAPACITY_MODE', 'SOURCE_REPOSITORY', 'SOURCE_COMMIT', 'WORKFLOW_COMMIT', 'WORKFLOW_TOKEN',
     'GITHUB_REPOSITORY', 'GITHUB_WORKSPACE',
     'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_OUTPUT', 'RUNNER_TEMP', 'GH_TOKEN',
@@ -291,7 +274,7 @@ export function runPlan(env = process.env, runner = spawnSync) {
   if (!/^[0-9]+$/.test(env.GITHUB_RUN_ID) || !/^[0-9]+$/.test(env.GITHUB_RUN_ATTEMPT)) {
     throw new Error('Invalid workflow run identity.');
   }
-  const prepared = prepareInputs(env.COMPONENT, env.ARM_SUBSCRIPTION_ID, variables, imports, env.CAPACITY_MODE);
+  const prepared = prepareInputs(env.COMPONENT, env.ARM_SUBSCRIPTION_ID, env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS, env.CAPACITY_MODE);
   validateEnvironmentInputs(env, prepared.variables);
   const work = mkdtempSync(path.join(env.RUNNER_TEMP, 'development-plan-'));
   const log = path.join(work, 'diagnostic.txt');
