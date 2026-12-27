@@ -64,8 +64,9 @@ between Identity and Billing.
    and locking. Do not commit credentials, private inputs, state, saved plans,
    or backend configuration. Review backend migration separately.
 4. The example omits workloads. `app_images` requires immutable API, web,
-   worker, and migration image digests from `development_registry`, whose
-   password is a separately provisioned, versioned Key Vault secret. Setting
+   and worker image digests from `development_registry`; its migration image
+   is required only when configuring the migration job. The registry password
+   is a separately provisioned, versioned Key Vault secret. Setting
    `app_images` back to null plans deletion of managed workloads. Configure
    `iam` only after its distinct versioned SQL and Auth0 secrets exist.
    Provision and verify the SQL users and least-privilege roles separately.
@@ -83,8 +84,15 @@ between Identity and Billing.
    runtime proxy provisions Billing or changes Billing's authorization and
    MFA requirements.
 
-Identity's `api_ingress_fqdn` output is the internal API hostname, or null
-until apps are configured. For Billing's `development_api.identity_origin`,
+Identity does not export the API ingress hostname as a Terraform output. Once
+the API is deployed, retrieve its ingress FQDN from the Azure Container App:
+
+```powershell
+az containerapp show --resource-group $group --name $apiApp --query properties.configuration.ingress.fqdn --output tsv
+```
+
+Set `$group` to the workload resource group and `$apiApp` to the Identity API
+Container App name. For Billing's `development_api.identity_origin`,
 construct the HTTPS origin using the actual hostname and selected ingress port,
 for example `https://api.example.invalid:8080/` for development TCP TLS.
 Confirm DNS from Billing, certificate SAN and trusted CA, SNI, and connectivity.
