@@ -27,7 +27,10 @@ resource "azapi_resource" "migration_job" {
         replicaRetryLimit   = 0
         replicaTimeout      = 1800
         identitySettings = [{
-          identity  = azurerm_user_assigned_identity.runtime["migration"].id
+          identity = join("/", [
+            for index, segment in split("/", azurerm_user_assigned_identity.runtime["migration"].id) :
+            index == 3 ? lower(segment) : segment
+          ])
           lifecycle = "Main"
         }]
         registries = [merge(
