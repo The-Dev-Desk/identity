@@ -404,7 +404,6 @@ added during creation or edited in General. Creation recovery retains the
 original description. Apply the organization-description database migration
 using the deployment's migration process and deploy the updated API before the
 SPA; the migration refuses rollback while descriptions exist.
-The SPA reports when an older API does not support descriptions.
 
 The organization page shows actions according to the current role's permissions.
 On the **Members** page, authorized users can edit roles or remove eligible
