@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { hash, prepareInputs, validateEnvironmentInputs } from './development-terraform-plan.mjs';
-import { azureStatus, runApply, validateBinding, validatePlanChanges, verifyEnvironmentAvailability } from './development-terraform-apply.mjs';
+import { azureStatus, runApply, validateBinding, validatePlanChanges, verifyDevelopmentImages, verifyEnvironmentAvailability } from './development-terraform-apply.mjs';
 
 const subscription = '11111111-2222-3333-4444-555555555555';
 const commit = 'a'.repeat(40);
@@ -33,6 +33,8 @@ function fixture() {
   mkdirSync(temp);
   const lock = path.join(root, '.terraform.lock.hcl');
   writeFileSync(lock, 'test lock');
+  const imageOverride = path.join(infra, 'development-image-ownership.tf');
+  writeFileSync(imageOverride, readFileSync(new URL('./development-image-ownership.tf', import.meta.url)));
   const env = {
     ...process.env,
     COMPONENT: 'identity',
@@ -85,6 +87,7 @@ function fixture() {
     env, prepared, metadata, contents, lock, temp, root,
     cleanup() {
       rmSync(lock);
+      rmSync(imageOverride);
       rmdirSync(root);
       rmdirSync(infra);
       rmdirSync(source);
@@ -93,6 +96,52 @@ function fixture() {
     },
   };
 }
+
+test('rejects stale or unverifiable development images before applying a saved plan', () => {
+  const f = fixture();
+  const log = path.join(f.temp, 'image-check.log');
+  const id = `/subscriptions/${subscription}/resourceGroups/example/providers/Microsoft.App/containerApps/api`;
+  const app = {
+    address: 'azurerm_container_app.api[0]',
+    mode: 'managed',
+    type: 'azurerm_container_app',
+    change: {
+      actions: ['update'],
+      before: { id, template: [{ container: [{ name: 'api', image: 'registry/api@sha256:old' }] }] },
+      after: { template: [{ container: [{ name: 'api', image: 'registry/api@sha256:old' }] }] },
+    },
+  };
+  const plan = { resource_changes: [app] };
+  const run = (stdout, status = 0) => () => ({ status, stdout, stderr: '' });
+  try {
+    verifyDevelopmentImages(plan, f.env, run('[{"name":"api","image":"registry/api@sha256:old"}]'), log);
+    for (const result of [
+      run('[{"name":"api","image":"registry/api@sha256:new"}]'),
+      run('[{"name":"other","image":"registry/api@sha256:old"}]'),
+      run('[]'), run('invalid'), run('', 1),
+    ]) {
+      assert.throws(() => verifyDevelopmentImages(plan, f.env, result, log));
+    }
+    assert.throws(() => verifyDevelopmentImages({ resource_changes: [{ ...app, address: 'azurerm_container_app.other[0]' }] }, f.env, run('[]'), log));
+    assert.throws(() => verifyDevelopmentImages({ resource_changes: [{ ...app, mode: 'invalid' }] }, f.env, run('[]'), log));
+    assert.throws(() => verifyDevelopmentImages({ resource_changes: [{ ...app, change: { ...app.change, before: null } }] }, f.env, run('[]'), log));
+    assert.throws(() => verifyDevelopmentImages({ resource_changes: [{ ...app, change: { ...app.change, before: { ...app.change.before, id: '/invalid' } } }] }, f.env, run('[]'), log));
+    for (const actions of [['update'], ['delete', 'create']]) {
+      const after = { template: [{ container: [{ name: 'api', image: 'registry/api@sha256:stale' }] }] };
+      assert.throws(() => verifyDevelopmentImages({ resource_changes: [{ ...app, change: { ...app.change, actions, after } }] }, f.env, run('[]'), log));
+    }
+    assert.throws(() => verifyDevelopmentImages({ resource_changes: [{ ...app, change: { ...app.change, after: null } }] }, f.env, run('[]'), log));
+    verifyDevelopmentImages({ resource_changes: [{ ...app, change: { actions: ['create'], before: null } }] }, f.env, () => {
+      throw new Error('New resources do not have a live image to check.');
+    }, log);
+    verifyDevelopmentImages(plan, { ...f.env, COMPONENT: 'billing' }, () => {
+      throw new Error('Billing images are not managed by the Identity override.');
+    }, log);
+  } finally {
+    rmSync(log, { force: true });
+    f.cleanup();
+  }
+});
 
 test('binds a recent plan to reviewed metadata, inputs, source, and backend', () => {
   const f = fixture();
@@ -314,6 +363,50 @@ test('applies only the reviewed plan after checking the environment', async () =
     assert.deepEqual(readdirSync(f.root), ['.terraform.lock.hcl']);
   } finally {
     console.log = original;
+    f.cleanup();
+  }
+});
+
+test('does not apply when a deployment changed an image after planning', async () => {
+  const f = fixture();
+  const commands = [];
+  const uploads = [];
+  const baseRunner = runnerFor(f, commands, uploads);
+  const app = {
+    address: 'azurerm_container_app.api[0]',
+    mode: 'managed',
+    type: 'azurerm_container_app',
+    change: {
+      actions: ['update'],
+      before: {
+        id: `/subscriptions/${subscription}/resourceGroups/example/providers/Microsoft.App/containerApps/api`,
+        template: [{ container: [{ name: 'api', image: 'registry/api@sha256:old' }] }],
+      },
+      after: { template: [{ container: [{ name: 'api', image: 'registry/api@sha256:old' }] }] },
+    },
+  };
+  const runner = (command, args, options) => {
+    if (command === 'terraform' && args[1] === 'show' && args[2] === '-json') {
+      commands.push([command, ...args]);
+      return { status: 0, stdout: JSON.stringify({ resource_changes: [app] }), stderr: '' };
+    }
+    if (command === 'az' && args[0] === 'containerapp') {
+      commands.push([command, ...args]);
+      return { status: 0, stdout: '[{"name":"api","image":"registry/api@sha256:new"}]', stderr: '' };
+    }
+    return baseRunner(command, args, options);
+  };
+  const original = console.error;
+  console.error = () => {};
+  try {
+    await runApply(f.env, runner, async () => 200);
+    assert.equal(commands.filter(([command, , action]) => command === 'terraform' && action === 'apply').length, 0);
+    assert.equal(uploads.length, 1);
+    assert.equal(process.exitCode, 1);
+    assert.deepEqual(readdirSync(f.root), ['.terraform.lock.hcl']);
+  } finally {
+    process.exitCode = 0;
+    console.error = original;
     f.cleanup();
   }
 });

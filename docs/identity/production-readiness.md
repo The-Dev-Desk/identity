@@ -127,6 +127,15 @@ roots. GitHub's queue is bounded at 100 pending jobs. The pinned actionlint
 release does not yet recognize `queue`, so CI narrowly ignores that syntax
 diagnostic while tests verify the intended group and queue settings.
 
+For Identity, these protected workflows use a development-only override so
+CI owns existing API, web, and worker images. Terraform still uses the
+configured images when creating apps; changing those inputs does not deploy
+new images to existing apps. Production and other Terraform roots are
+unchanged. Apply compares live images with the reviewed plan and rejects a
+stale plan. Exclude manual and other non-workflow app writers throughout
+apply: the image check and Terraform apply are not an atomic Azure operation.
+The override applies only to these workflows, not direct Terraform commands.
+
 #### Development capacity
 
 Dispatch **Change development capacity** and select an explicit

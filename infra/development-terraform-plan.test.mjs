@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { hash, latestSourceRun, prepareInputs, runPlan, validateProtection, validateSource, validateSourceJobs, verifyGuards, verifyUnusedStateKey } from './development-terraform-plan.mjs';
+import { fileURLToPath } from 'node:url';
+import { createDevelopmentImageOverride, hash, latestSourceRun, prepareInputs, runPlan, validateProtection, validateSource, validateSourceJobs, verifyGuards, verifyUnusedStateKey } from './development-terraform-plan.mjs';
 
 const subscription = '11111111-2222-3333-4444-555555555555';
 const commit = 'a'.repeat(40);
@@ -152,6 +153,8 @@ function fixture() {
   mkdirSync(temp);
   const lock = path.join(root, '.terraform.lock.hcl');
   writeFileSync(lock, 'test lock');
+  const imageOverride = path.join(infra, 'development-image-ownership.tf');
+  writeFileSync(imageOverride, readFileSync(new URL('./development-image-ownership.tf', import.meta.url)));
   const env = {
     ...process.env,
     COMPONENT: 'identity',
@@ -184,6 +187,7 @@ function fixture() {
     cleanup() {
       rmSync(env.GITHUB_OUTPUT, { force: true });
       rmSync(lock);
+      rmSync(imageOverride);
       rmdirSync(root);
       rmdirSync(infra);
       rmdirSync(source);
@@ -192,6 +196,46 @@ function fixture() {
     },
   };
 }
+
+test('creates the image override only for development Identity and preserves existing files', () => {
+  const f = fixture();
+  const source = path.join(f.env.GITHUB_WORKSPACE, 'terraform-source');
+  const target = path.join(f.root, 'zz-development-image-ownership_override.tf');
+  try {
+    assert.equal(createDevelopmentImageOverride('billing', source, f.root), null);
+    assert.equal(createDevelopmentImageOverride('identity', source, f.root), target);
+    assert.equal(readFileSync(target, 'utf8'), readFileSync(new URL('./development-image-ownership.tf', import.meta.url), 'utf8'));
+    assert.throws(() => createDevelopmentImageOverride('identity', source, f.root), { code: 'EEXIST' });
+  } finally {
+    rmSync(target, { force: true });
+    f.cleanup();
+  }
+});
+
+test('preserves bootstrap and preconditions while ignoring existing images', { skip: !process.env.TERRAFORM_TEST_BINARY }, () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'identity-image-ownership-'));
+  const infra = path.dirname(fileURLToPath(import.meta.url));
+  const fixtureRoot = path.join(infra, 'terraform', 'tests', 'fixtures', 'development_image_ownership');
+  const terraform = process.env.TERRAFORM_TEST_BINARY;
+  const run = (args) => spawnSync(terraform, [`-chdir=${root}`, ...args], { encoding: 'utf8' });
+  try {
+    for (const file of ['main.tf', 'ownership.tftest.hcl']) copyFileSync(path.join(fixtureRoot, file), path.join(root, file));
+    copyFileSync(path.join(infra, 'terraform', '.terraform.lock.hcl'), path.join(root, '.terraform.lock.hcl'));
+    const initialized = run([
+      'init', '-backend=false', '-input=false', '-no-color',
+      `-plugin-dir=${path.join(infra, 'terraform', '.terraform', 'providers')}`,
+    ]);
+    assert.equal(initialized.status, 0, initialized.stderr || initialized.stdout);
+    const withoutOverride = run(['test', '-no-color']);
+    assert.notEqual(withoutOverride.status, 0);
+    assert.match(withoutOverride.stdout + withoutOverride.stderr, /Existing deployment images must be preserved/);
+    copyFileSync(path.join(infra, 'development-image-ownership.tf'), path.join(root, 'zz-development-image-ownership_override.tf'));
+    const withOverride = run(['test', '-no-color']);
+    assert.equal(withOverride.status, 0, withOverride.stderr || withOverride.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function ghResult(args) {
   const endpoint = args[1];

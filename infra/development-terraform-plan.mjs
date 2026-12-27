@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, existsSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync,
+  appendFileSync, closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmdirSync, rmSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,6 +18,21 @@ export const roots = {
 };
 export const stateBackendComponents = ['state-backend', 'state-backend-group', 'state-recovery', 'state-recovery-group'];
 export const stateBackendGroupComponents = ['state-backend-group', 'state-recovery-group'];
+export function createDevelopmentImageOverride(component, source, root) {
+  if (component !== 'identity') return null;
+  const contents = readFileSync(path.join(source, 'infra', 'development-image-ownership.tf'));
+  const file = path.join(root, 'zz-development-image-ownership_override.tf');
+  const descriptor = openSync(file, 'wx', 0o600);
+  try {
+    writeFileSync(descriptor, contents);
+  } catch (error) {
+    closeSync(descriptor);
+    rmSync(file);
+    throw error;
+  }
+  closeSync(descriptor);
+  return file;
+}
 const requiredChecks = {
   accounts: { 'ci.yml': ['validate-accounts-terraform', 'build'] },
   foundation: { 'ci.yml': ['validate-shared-foundation-terraform', 'build'] },
@@ -287,6 +302,7 @@ export function runPlan(env = process.env, runner = spawnSync) {
   const importFile = path.join(root, 'zz-development-imports.tf.json');
   const prefix = `${env.COMPONENT}/${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`;
   let importCreated = false;
+  let overrideFile = null;
   let diagnosticsSafe = false;
   writeFileSync(log, '', { mode: 0o600 });
   try {
@@ -295,6 +311,7 @@ export function runPlan(env = process.env, runner = spawnSync) {
     verifyGuards(env, source, 'development-terraform-plan', log, runner);
     if (stateBackendComponents.includes(env.COMPONENT)) verifyUnusedStateKey(env, log, runner);
     if (existsSync(importFile)) throw new Error('The generated import file already exists.');
+    overrideFile = createDevelopmentImageOverride(env.COMPONENT, source, root);
     writeFileSync(vars, JSON.stringify(prepared.variables), { mode: 0o600 });
     const tf = (args) => execute('terraform', [`-chdir=${root}`, ...args], { env }, log, runner);
     tf(['init', '-backend=false', '-input=false', '-lockfile=readonly', '-no-color']);
@@ -353,6 +370,7 @@ export function runPlan(env = process.env, runner = spawnSync) {
     process.exitCode = 1;
   } finally {
     if (importCreated) rmSync(importFile);
+    if (overrideFile) rmSync(overrideFile);
     for (const file of [vars, binary, text, metadata, log]) {
       if (existsSync(file)) rmSync(file);
     }
