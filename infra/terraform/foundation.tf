@@ -42,6 +42,17 @@ data "azurerm_mssql_server" "external" {
   count               = local.external_foundation ? 1 : 0
   name                = split("/", var.external_development_foundation.sql_server_id)[8]
   resource_group_name = split("/", var.external_development_foundation.sql_server_id)[4]
+
+  lifecycle {
+    postcondition {
+      condition = (
+        lower(self.id) == lower(var.external_development_foundation.sql_server_id) &&
+        lower(self.fully_qualified_domain_name) == "${lower(split("/", var.external_development_foundation.sql_server_id)[8])}.database.windows.net" &&
+        lower(replace(self.location, " ", "")) == lower(replace(var.location, " ", ""))
+      )
+      error_message = "The external SQL server's ID, FQDN, and region must match the configured foundation server and Identity location."
+    }
+  }
 }
 
 resource "azurerm_log_analytics_workspace" "main" {
