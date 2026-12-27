@@ -8,6 +8,7 @@ terraform {
 }
 
 resource "azapi_resource" "database" {
+  count                     = 1
   type                      = "Microsoft.Sql/servers/databases@2025-01-01"
   parent_id                 = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.Sql/servers/example"
   name                      = "Identity"
@@ -36,5 +37,5 @@ resource "azapi_resource" "database" {
 }
 
 output "database_id" {
-  value = azapi_resource.database.id
+  value = azapi_resource.database[0].id
 }

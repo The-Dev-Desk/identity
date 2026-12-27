@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { hash, prepareInputs, selectPrivateInputs, validateEnvironmentInputs } from './development-terraform-plan.mjs';
-import { runApply, validateBinding, validatePlanChanges, verifyNoOverlap } from './development-terraform-apply.mjs';
+import { azureStatus, runApply, validateBinding, validatePlanChanges, verifyEnvironmentAvailability } from './development-terraform-apply.mjs';
 
 const subscription = '11111111-2222-3333-4444-555555555555';
 const commit = 'a'.repeat(40);
-const legacy = `/subscriptions/${subscription}/resourceGroups/old/providers/Microsoft.App/managedEnvironments/old`;
+const otherEnvironment = `/subscriptions/${subscription}/resourceGroups/other/providers/Microsoft.App/managedEnvironments/other`;
 const replacement = `/subscriptions/${subscription}/resourceGroups/new/providers/Microsoft.App/managedEnvironments/new`;
 const environment = {
   can_admins_bypass: false,
@@ -56,7 +57,6 @@ function fixture() {
     PLAN_CONTAINER: 'private-plans',
     DIAGNOSTIC_ACCOUNT: 'diagnostics',
     DIAGNOSTIC_CONTAINER: 'private-diagnostics',
-    LEGACY_ENVIRONMENT_ID: legacy,
     EXPECTED_ENVIRONMENT_ID: replacement,
     PRIVATE_TFVARS: JSON.stringify({ external_container_apps_environment_id: replacement }),
     PRIVATE_IMPORTS: '[]',
@@ -76,7 +76,6 @@ function fixture() {
     importsSha256: hash(JSON.stringify(prepared.imports)),
     backendSha256: hash(JSON.stringify([subscription, env.STATE_ACCOUNT, env.STATE_CONTAINER, env.STATE_KEY])),
     lockSha256: hash(readFileSync(lock)),
-    legacyEnvironmentId: legacy,
     expectedEnvironmentId: replacement,
   };
   const contents = { plan, text, metadata: Buffer.from(JSON.stringify(metadata)) };
@@ -107,7 +106,7 @@ test('binds a recent plan to reviewed metadata, inputs, source, and backend', ()
     assert.throws(() => validateBinding(f.env, f.metadata, { ...f.contents, text: Buffer.from('tampered') }, f.prepared, readFileSync(f.lock), created, now));
     assert.throws(() => validateBinding(f.env, f.metadata, { ...f.contents, metadata: Buffer.from('{}') }, f.prepared, readFileSync(f.lock), created, now));
     assert.throws(() => validateBinding(f.env, f.metadata, f.contents, f.prepared, readFileSync(f.lock), new Date(now - 86_400_001).toISOString(), now));
-    assert.throws(() => validateBinding({ ...f.env, LEGACY_ENVIRONMENT_ID: replacement }, f.metadata, f.contents, f.prepared, readFileSync(f.lock), created, now));
+    assert.throws(() => validateBinding({ ...f.env, EXPECTED_ENVIRONMENT_ID: otherEnvironment }, f.metadata, f.contents, f.prepared, readFileSync(f.lock), created, now));
     const idle = prepareInputs('identity', subscription, f.env.PRIVATE_TFVARS, f.env.PRIVATE_IMPORTS, 'idle');
     assert.throws(() => validateBinding(f.env, f.metadata, f.contents, idle, readFileSync(f.lock), created, now));
     const stagedEnv = { ...f.env, IDENTITY_INPUT_PROFILE: 'staged', IDENTITY_STAGED_TFVARS: '{"different":true}', IDENTITY_STAGED_IMPORTS: '[]' };
@@ -199,7 +198,7 @@ test('rejects applying a Billing migration plan with different staged inputs', (
   }
 });
 
-test('rejects foundation deletion and mismatched or overlapping environments', () => {
+test('rejects foundation deletion and mismatched environments', () => {
   validatePlanChanges({ resource_changes: [{ type: 'azurerm_container_app', change: { actions: ['delete', 'create'] } }] });
   for (const resource of [
     { type: 'azurerm_resource_group', change: { actions: ['delete'] } },
@@ -215,17 +214,14 @@ test('rejects foundation deletion and mismatched or overlapping environments', (
   ]) {
     assert.throws(() => validatePlanChanges({ resource_changes: [resource] }));
   }
-  const env = { COMPONENT: 'identity', ARM_SUBSCRIPTION_ID: subscription, LEGACY_ENVIRONMENT_ID: legacy, EXPECTED_ENVIRONMENT_ID: replacement };
+  const env = { COMPONENT: 'identity', ARM_SUBSCRIPTION_ID: subscription, EXPECTED_ENVIRONMENT_ID: replacement };
   validateEnvironmentInputs(env, { external_container_apps_environment_id: replacement });
-  assert.throws(() => validateEnvironmentInputs(env, { external_container_apps_environment_id: legacy }));
-  assert.throws(() => validateEnvironmentInputs({ ...env, LEGACY_ENVIRONMENT_ID: replacement }, { external_container_apps_environment_id: replacement }));
+  assert.throws(() => validateEnvironmentInputs(env, { external_container_apps_environment_id: otherEnvironment }));
+  assert.throws(() => validateEnvironmentInputs({ ...env, EXPECTED_ENVIRONMENT_ID: 'invalid' }, {}));
   validateEnvironmentInputs({ ...env, COMPONENT: 'foundation' }, {});
-  assert.throws(() => validateEnvironmentInputs({ ...env, COMPONENT: 'foundation', LEGACY_ENVIRONMENT_ID: replacement }, {}));
   validateEnvironmentInputs({ ...env, COMPONENT: 'state-backend' }, {});
-  assert.throws(() => validateEnvironmentInputs({ ...env, COMPONENT: 'state-backend', LEGACY_ENVIRONMENT_ID: replacement }, {}));
   for (const component of ['state-recovery', 'state-recovery-group']) {
     validateEnvironmentInputs({ ...env, COMPONENT: component }, {});
-    assert.throws(() => validateEnvironmentInputs({ ...env, COMPONENT: component, LEGACY_ENVIRONMENT_ID: replacement }, {}));
   }
 });
 
@@ -269,20 +265,43 @@ test('only allows the reviewed new backend resource group', () => {
   }
 });
 
-test('allows foundation deployment before the replacement environment but not during overlap', async () => {
-  const env = { COMPONENT: 'foundation', LEGACY_ENVIRONMENT_ID: legacy, EXPECTED_ENVIRONMENT_ID: replacement };
+test('allows foundation deployment before the reviewed environment exists', async () => {
+  const env = { COMPONENT: 'foundation', EXPECTED_ENVIRONMENT_ID: replacement };
   const runner = () => ({ status: 0, stdout: 'token' });
-  await verifyNoOverlap(env, runner, '', async () => 404);
-  await verifyNoOverlap(env, runner, '', async (id) => id === legacy ? 404 : 200);
-  await assert.rejects(() => verifyNoOverlap(env, runner, '', async () => 200));
-  await assert.rejects(() => verifyNoOverlap(env, runner, '', async (id) => id === legacy ? 404 : 403));
+  await verifyEnvironmentAvailability(env, runner, '', async () => 404);
+  await verifyEnvironmentAvailability(env, runner, '', async () => 200);
+  await assert.rejects(() => verifyEnvironmentAvailability(env, runner, '', async () => 403));
 });
 
-for (const component of ['state-backend', 'state-recovery', 'state-recovery-group']) test(`allows ${component} creation before the replacement environment without allowing overlap`, async () => {
-  const env = { COMPONENT: component, LEGACY_ENVIRONMENT_ID: legacy, EXPECTED_ENVIRONMENT_ID: replacement };
+for (const component of ['state-backend', 'state-recovery', 'state-recovery-group']) test(`allows ${component} creation before the reviewed environment exists`, async () => {
+  const env = { COMPONENT: component, EXPECTED_ENVIRONMENT_ID: replacement };
   const runner = () => ({ status: 0, stdout: 'token' });
-  await verifyNoOverlap(env, runner, '', async () => 404);
-  await assert.rejects(() => verifyNoOverlap(env, runner, '', async () => 200));
+  await verifyEnvironmentAvailability(env, runner, '', async () => 404);
+  await verifyEnvironmentAvailability(env, runner, '', async () => 200);
+  await assert.rejects(() => verifyEnvironmentAvailability(env, runner, '', async () => 403));
+});
+
+test('bounds Azure status requests and rejects interrupted responses', async () => {
+  const fakeRequest = (event) => (_url, _options, callback) => {
+    const req = new EventEmitter();
+    req.destroy = () => req.emit('error', new Error('interrupted'));
+    req.end = () => {
+      if (event === 'timeout') return;
+      queueMicrotask(() => {
+        const res = new EventEmitter();
+        res.statusCode = 404;
+        res.complete = event === 'end';
+        res.resume = () => {};
+        callback(res);
+        res.emit(event);
+      });
+    };
+    return req;
+  };
+  assert.equal(await azureStatus(replacement, 'token', 100, fakeRequest('end')), 404);
+  for (const event of ['aborted', 'close', 'timeout']) {
+    await assert.rejects(() => azureStatus(replacement, 'token', 5, fakeRequest(event)));
+  }
 });
 
 function runnerFor(f, commands, uploads) {
@@ -318,7 +337,7 @@ function runnerFor(f, commands, uploads) {
   };
 }
 
-test('applies only the reviewed plan after checking no overlap', async () => {
+test('applies only the reviewed plan after checking the environment', async () => {
   const f = fixture();
   const commands = [];
   const uploads = [];
@@ -328,7 +347,8 @@ test('applies only the reviewed plan after checking no overlap', async () => {
   try {
     await runApply(f.env, runnerFor(f, commands, uploads), async (id, token) => {
       assert.equal(token, 'private-access-token');
-      return id === legacy ? 404 : 200;
+      assert.equal(id, replacement);
+      return 200;
     });
     assert.equal(commands.filter(([command, , action]) => command === 'terraform' && action === 'apply').length, 1);
     assert.deepEqual(uploads, []);
@@ -356,7 +376,7 @@ test('applies a plan bound to the staged Identity inputs', async () => {
       PRIVATE_TFVARS: '',
       PRIVATE_IMPORTS: '',
     };
-    await runApply(staged, runnerFor(f, commands, uploads), async (id) => id === legacy ? 404 : 200);
+    await runApply(staged, runnerFor(f, commands, uploads), async () => 200);
     assert.equal(commands.filter(([command, , action]) => command === 'terraform' && action === 'apply').length, 1);
     assert.deepEqual(uploads, []);
   } finally {
@@ -384,9 +404,8 @@ test('does not apply when the selected capacity mode differs from the reviewed p
 });
 
 for (const [description, status] of [
-  ['the old environment still exists', async () => 200],
-  ['access to the old environment cannot be verified', async () => 403],
-  ['the replacement environment is missing', async () => 404],
+  ['access to the reviewed environment cannot be verified', async () => 403],
+  ['the reviewed environment is missing', async () => 404],
 ]) {
   test(`does not apply when ${description}`, async () => {
     const f = fixture();

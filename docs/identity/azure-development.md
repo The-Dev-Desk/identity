@@ -36,13 +36,10 @@ The referenced SQL server must match its configured ID and Azure SQL hostname
 and be in the Identity region. Confirm Entra-only SQL authentication, network
 paths, and permissions.
 
-Do not switch an existing deployment by simply changing these inputs. Data
-transfer, state ownership, network-rule ownership, rollback, and imports
-require separate reviewed plans and recovery verification. The opt-in
-`adopt_existing_development_database` imports an existing Identity database
-without managing its configuration; it does not transfer data or server
-ownership. Do not import a server managed elsewhere or share one database
-between Identity and Billing.
+Do not switch an existing deployment by simply changing these inputs. State
+ownership and network-rule changes require separate reviewed plans. Do not
+import a server managed elsewhere or share one database between Identity and
+Billing.
 
 The managed database's ID postcondition detects a mismatch with the configured
 server. If the ID is unknown during planning, Terraform evaluates it after the

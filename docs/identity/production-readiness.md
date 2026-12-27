@@ -49,8 +49,7 @@ import or apply it without a complete reviewed plan and separate approval.
 
 ## Identity acceptance criteria and gap assessment
 
-The scope includes the [earlier identity plan](https://github.com/The-Dev-Desk/identity/blob/main/web/PLAN.md) and later
-[account and organization portal work](https://github.com/The-Dev-Desk/identity/blob/main/ORGANIZATION-PORTAL-PLAN.md): registration, sign-in,
+The scope includes registration, sign-in,
 organization and member administration, invitations, audit viewing, and the
 documented lifecycle. Product features such as reviews and billing are not
 part of this assessment. The criteria below describe the desired outcome;
@@ -79,7 +78,7 @@ such as password reset and email MFA; verify those independently.
 | Area | Implementation and automated coverage | Still needed |
 |---|---|---|
 | Sign-in and registration | A new user can sign up, verify their email, and register without an organization, then create one as Owner or accept an invitation. An unverified identity cannot register or onboard. Retries must not create duplicates; a changed onboarding request with the same key conflicts. Password reset uses Auth0's hosted flow. | [Current-user HTTP tests](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Features/Users/UserHttpTests.cs) and [onboarding HTTP tests](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Features/Onboarding/OnboardingHttpTests.cs) exercise a fake provider and idempotency. Verify signup, standalone registration, verification, organization creation, reset, and recovery in each target environment. |
-| Account and organization portal | Zero-, one-, and multiple-organization journeys, invitations and authorized deep links work without bypassing server authorization. Display-name settings update only the caller's application account. | Local automated checks are recorded in the portal plan. Verify manual accessibility, browser flows, and real provider behavior before deploying. |
+| Account and organization portal | Zero-, one-, and multiple-organization journeys, invitations and authorized deep links work without bypassing server authorization. Display-name settings update only the caller's application account. | [Frontend tests](https://github.com/The-Dev-Desk/identity/tree/main/web/src/features) exercise portal behavior. Verify manual accessibility, browser flows, and real provider behavior before deploying. |
 | Profile photos and organization logos | Optional private image endpoints validate and normalize uploads; authorized clients retrieve images through the API. [Image HTTP tests](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Features/ImageHttpTests.cs) use disposable SQL Server and Azurite. | Verify authenticated upload, read, and removal, role restrictions, storage permissions, and recovery in each target environment. Production deletion and consistent SQL/blob restore remain unresolved; see [image operations](https://docs.thedevdesk.com/platform/identity/operations/#profile-and-organization-images). |
 | Invitations | An authorized member can invite a non-Owner role; no membership is created before acceptance. A new or existing user with the matching verified email can accept. Wrong-email, unverified, expired, and revoked invitations cannot grant access; retries cannot create duplicate memberships. An email must actually arrive and its link must work. | [Invitation workflow](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Features/Invitations/DatabaseInvitationWorkflowTests.cs) and [HTTP tests](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Features/Invitations/InvitationHttpTests.cs) use fake providers and delivery. Real SendGrid delivery, Auth0 verification, and the end-to-end browser flow remain to be verified for each deployment. A SendGrid `202` alone is not delivery. |
 | Tenant access and MFA | An authenticated user can access only active organizations where they hold an active membership and the required permission. Changing a tenant ID or role in the client cannot grant access. Administrative operations reject missing or stale MFA evidence when enforcement is enabled. MFA is operator-configured, not a customer organization setting. | [Tenant authorization tests](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Features/Users/UserTenantAuthorizationTests.cs) and [MFA token tests](https://github.com/The-Dev-Desk/identity/blob/main/tests/Identity.IntegrationTests/Authorization/Auth0StepUpTokenTests.cs) cover representative cases with test identities. Verify the complete role matrix, real Auth0 MFA enrollment, recovery, and claim behavior in the target environment. MFA may be disabled only for test-only Development use. |
@@ -167,28 +166,6 @@ public IP, and other fixed or usage-based charges do not disappear in idle mode.
 These controls require the workflow changes, protected environments, and
 deployment prerequisites to be set up and verified before use.
 
-For an approved no-overlap development cutover, the separately dispatched
-`Remove reviewed legacy development environment` workflow uses the same apply
-environment and deployment queue. Confirm DNS provider access, downtime,
-recovery, and foundation preservation before dispatch. Store a privately
-reviewed `LEGACY_INVENTORY` JSON object with `environmentId` and arrays `apps`,
-`jobs`, and `certificates` containing the exact resource IDs. Supply the
-SHA-256 of those exact UTF-8 bytes when dispatching, and manually approve the
-protected job. Never place inventory or private identifiers in public logs.
-Before setting `INVENTORY_ACCESS_CONFIRMED` to `true`, verify that the apply
-identity can enumerate **all** Container Apps and jobs across the subscription:
-Azure can silently omit resources outside its permissions. Grant only the
-necessary read permissions and verify their scope. The workflow compares the
-live inventory, managed certificates, and visible environment child resources
-with the reviewed inventory, refuses an existing replacement, and writes
-preflight and result diagnostics only to
-private storage. It removes only the reviewed apps, jobs, certificates, and
-old environment; SQL, Key Vault, and managed identities are not targeted.
-Azure environment deletion is asynchronous and can take time; the job waits for
-confirmed absence. If it fails after deletion begins, inspect its private
-diagnostic and Azure state, then re-inventory and review the remainder before
-retrying. The Azure-managed network resources are cleaned up by Azure.
-
 Independent review is the default. For a temporary development-only exception,
 allow self-review in each environment's protection settings and set its
 `ALLOW_DEVELOPMENT_SELF_REVIEW` variable to `true`. A configured reviewer must
@@ -223,10 +200,11 @@ Provide `STATE_BACKEND_GROUP_TFVARS`, `STATE_BACKEND_TFVARS`, `FOUNDATION_TFVARS
 `IDENTITY_IMPORTS`, and `BILLING_IMPORTS` as JSON arrays of objects with
 `address` and `id` fields. Use `[]` when no
 additional imports are needed. Inputs must use versioned secret references,
-not credential values. Database adoption already declared in Terraform must
-not be duplicated in the import array. Review state ownership and every
-import before planning; a saved plan is sensitive even when inputs contain
-only references.
+not credential values. Imports must be supplied explicitly; review state
+ownership and every import before planning. A saved plan is sensitive even
+when inputs contain only references. If an existing Identity database must be
+imported, use its Azure resource ID with the indexed address
+`azapi_resource.database[0]` and review all configuration changes before apply.
 
 For an independently managed recovery account, `state-recovery-group` and
 `state-recovery` reuse the same roots and guards with separate
@@ -298,7 +276,7 @@ secret versions and RBAC. Workspace IDs are supplied directly; verify the
 workspace and its ownership before planning. Identity manages its SQL subnet
 rule by default; set `manage_external_development_sql_network_rule` to false
 only when another root owns it, after reviewing any existing rule's state
-transition. Database adoption remains separately opt-in.
+transition.
 
 To stage a replacement Identity input set without overwriting existing secrets,
 set `IDENTITY_STAGED_TFVARS` and `IDENTITY_STAGED_IMPORTS` in both protected
@@ -421,13 +399,12 @@ source identifiers, or plan contents in public logs or repository files.
 The apply environment needs the same source, state, plan, variable, import,
 and GitHub App settings, but its own Azure identity credentials.
 
-Both environments also require private `LEGACY_ENVIRONMENT_ID` and
-`EXPECTED_ENVIRONMENT_ID` settings. They must match the reviewed metadata and
-the selected Terraform inputs. Apply verifies that the old environment is
-absent; Identity and Billing additionally require the replacement to exist.
-These checks do not delete the old environment or restore its custom domain.
+Both environments also require the private `EXPECTED_ENVIRONMENT_ID` setting.
+It must match the reviewed metadata and the selected Terraform inputs.
+Identity and Billing applies require that environment to exist.
 Review the exact plan and metadata in private storage, and supply their hashes
-and the plan run ID when dispatching apply. Plans expire after 24 hours.
+and the plan run ID when dispatching apply. Plans expire after 24 hours; create
+a new plan after changing the workflow.
 
 Before any cutover, review real-state plans, ownership, imports, and costs;
 approve the exact apply; arrange the web custom-domain and

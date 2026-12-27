@@ -8,6 +8,7 @@ terraform {
 }
 
 resource "azurerm_mssql_server" "database" {
+  count                         = 1
   name                          = "exampledev1234-sql"
   resource_group_name           = "example-rg"
   location                      = "westus3"
@@ -28,5 +29,5 @@ resource "azurerm_mssql_server" "database" {
 }
 
 output "id" {
-  value = azurerm_mssql_server.database.id
+  value = azurerm_mssql_server.database[0].id
 }
