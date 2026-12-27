@@ -136,6 +136,11 @@ run "development_database_uses_free_limit" {
   }
 
   assert {
+    condition     = output.api_ingress_fqdn == null
+    error_message = "The internal API hostname must be null when application images are not configured."
+  }
+
+  assert {
     condition = (
       azapi_resource.database[0].body.properties.useFreeLimit == true &&
       azapi_resource.database[0].body.properties.freeLimitExhaustionBehavior == "AutoPause" &&
@@ -996,6 +1001,19 @@ run "development_workloads_keep_api_private" {
       password_secret_name    = "registry-password"
       password_secret_version = "00000000000000000000000000000000"
     }
+  }
+
+  override_resource {
+    target          = azurerm_container_app.api[0]
+    override_during = plan
+    values = {
+      ingress = { fqdn = "api.example.invalid" }
+    }
+  }
+
+  assert {
+    condition     = output.api_ingress_fqdn == "api.example.invalid"
+    error_message = "The API hostname output must come from the deployed API ingress."
   }
 
   assert {
@@ -2583,6 +2601,29 @@ run "legacy_managed_database" {
 
   module {
     source = "./tests/fixtures/legacy_database"
+  }
+}
+
+run "legacy_sql_server" {
+  command   = apply
+  state_key = "legacy-sql-server"
+
+  module {
+    source = "./tests/fixtures/legacy_sql_server"
+  }
+}
+
+run "managed_sql_server_state_moves_without_replacement" {
+  command   = plan
+  state_key = "legacy-sql-server"
+
+  variables {
+    environment = "development"
+  }
+
+  assert {
+    condition     = azurerm_mssql_server.database[0].id == run.legacy_sql_server.id
+    error_message = "The existing managed server must move to its indexed address without replacement."
   }
 }
 

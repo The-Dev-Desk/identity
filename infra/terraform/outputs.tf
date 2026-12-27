@@ -32,3 +32,8 @@ output "web_url" {
   description = "HTTPS URL of the web application, when deployed."
   value       = local.deploy_apps ? "https://${azurerm_container_app.web[0].ingress[0].fqdn}" : null
 }
+
+output "api_ingress_fqdn" {
+  description = "Internal API ingress hostname when deployed; the caller must configure the correct protocol, port, and TLS trust."
+  value       = local.deploy_apps ? azurerm_container_app.api[0].ingress[0].fqdn : null
+}
