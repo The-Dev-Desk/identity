@@ -26,7 +26,7 @@ jobs:
       - name: Verify generated Terraform imports
         env:
           TERRAFORM_TEST_BINARY: terraform
-        run: node --test ../../infra/development-terraform-plan.test.mjs ../../infra/development-terraform-apply.test.mjs
+        run: node --test ../../infra/development-terraform-plan.test.mjs ../../infra/development-terraform-apply.test.mjs ../../infra/terraform-sql-transition.test.mjs
 
   web:
     runs-on: ubuntu-latest
