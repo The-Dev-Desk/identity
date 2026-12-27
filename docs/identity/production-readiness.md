@@ -200,10 +200,9 @@ Provide `STATE_BACKEND_GROUP_TFVARS`, `STATE_BACKEND_TFVARS`, `FOUNDATION_TFVARS
 `IDENTITY_IMPORTS`, and `BILLING_IMPORTS` as JSON arrays of objects with
 `address` and `id` fields. Use `[]` when no
 additional imports are needed. Inputs must use versioned secret references,
-not credential values. Database adoption already declared in Terraform must
-not be duplicated in the import array. Review state ownership and every
-import before planning; a saved plan is sensitive even when inputs contain
-only references.
+not credential values. Imports must be supplied explicitly; review state
+ownership and every import before planning. A saved plan is sensitive even
+when inputs contain only references.
 
 For an independently managed recovery account, `state-recovery-group` and
 `state-recovery` reuse the same roots and guards with separate
@@ -275,7 +274,7 @@ secret versions and RBAC. Workspace IDs are supplied directly; verify the
 workspace and its ownership before planning. Identity manages its SQL subnet
 rule by default; set `manage_external_development_sql_network_rule` to false
 only when another root owns it, after reviewing any existing rule's state
-transition. Database adoption remains separately opt-in.
+transition.
 
 To stage a replacement Identity input set without overwriting existing secrets,
 set `IDENTITY_STAGED_TFVARS` and `IDENTITY_STAGED_IMPORTS` in both protected
