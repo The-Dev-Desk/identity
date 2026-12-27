@@ -195,9 +195,9 @@ permissions required by the reviewed changes. Its `DIAGNOSTIC_ACCOUNT` and
 `DIAGNOSTIC_CONTAINER` must identify separate restricted writable storage.
 
 Provide `STATE_BACKEND_GROUP_TFVARS`, `STATE_BACKEND_TFVARS`, `FOUNDATION_TFVARS`, `ACCOUNTS_TFVARS`,
-`IDENTITY_TFVARS`, and `BILLING_TFVARS` as private JSON objects, and
+`IDENTITY_STAGED_TFVARS`, and `BILLING_MIGRATION_TFVARS` as private JSON objects, and
 `STATE_BACKEND_GROUP_IMPORTS`, `STATE_BACKEND_IMPORTS`, `FOUNDATION_IMPORTS`, `ACCOUNTS_IMPORTS`,
-`IDENTITY_IMPORTS`, and `BILLING_IMPORTS` as JSON arrays of objects with
+`IDENTITY_STAGED_IMPORTS`, and `BILLING_MIGRATION_IMPORTS` as JSON arrays of objects with
 `address` and `id` fields. Use `[]` when no
 additional imports are needed. Inputs must use versioned secret references,
 not credential values. Imports must be supplied explicitly; review state
@@ -205,6 +205,9 @@ ownership and every import before planning. A saved plan is sensitive even
 when inputs contain only references. If an existing Identity database must be
 imported, use its Azure resource ID with the indexed address
 `azapi_resource.database[0]` and review all configuration changes before apply.
+The Identity and Billing secret names are retained to preserve the existing
+protected values; each component has one complete input set, not selectable
+profiles. Plan and apply bind those inputs by hash.
 
 For an independently managed recovery account, `state-recovery-group` and
 `state-recovery` reuse the same roots and guards with separate
@@ -277,41 +280,6 @@ workspace and its ownership before planning. Identity manages its SQL subnet
 rule by default; set `manage_external_development_sql_network_rule` to false
 only when another root owns it, after reviewing any existing rule's state
 transition.
-
-To stage a replacement Identity input set without overwriting existing secrets,
-set `IDENTITY_STAGED_TFVARS` and `IDENTITY_STAGED_IMPORTS` in both protected
-Terraform environments, then set the environment variable
-`IDENTITY_INPUT_PROFILE` to `staged` in both. The imports secret is a JSON
-array, including `[]` when no imports are needed. An unset profile retains
-the original inputs; an unknown profile or missing selected secret fails closed.
-Plan and apply bind the selected inputs by hash. A staged input set is a full
-configuration, not a patch: omitting workloads can plan their deletion, so
-review all changes and state ownership before applying.
-
-For a separate Identity migration-stage configuration, use
-`IDENTITY_MIGRATION_TFVARS`, `IDENTITY_MIGRATION_IMPORTS`, and
-`IDENTITY_INPUT_PROFILE=migration` in both protected environments. These
-inputs are independent of the original and staged profiles and must define
-the complete desired configuration. Review the full plan, existing state,
-permissions, and recovery before applying.
-
-Billing supports the same independent staging mechanism using
-`BILLING_STAGED_TFVARS`, `BILLING_STAGED_IMPORTS`,
-`BILLING_STAGED_SOURCE_REPOSITORY`, `BILLING_STAGED_SOURCE_COMMIT`, and
-`BILLING_INPUT_PROFILE=staged` in both protected environments. Billing's
-staged inputs are also a complete configuration; inspect any workload or
-role-assignment removal and reconcile state ownership before applying.
-Selecting one component's profile never selects another component's inputs.
-The source repository and commit are required for each profile independently;
-a missing staged pin never falls back to the original.
-
-For a separate Billing migration-stage configuration, use
-`BILLING_MIGRATION_TFVARS`, `BILLING_MIGRATION_IMPORTS`,
-`BILLING_MIGRATION_SOURCE_REPOSITORY`, `BILLING_MIGRATION_SOURCE_COMMIT`, and
-`BILLING_INPUT_PROFILE=migration` in both protected environments. These are
-independent of the original and staged inputs and fail closed when missing.
-Like staged inputs, they define the complete configuration and may plan
-deletions; review the full plan, ownership, permissions and recovery first.
 
 For a new development deployment that does not use a migration job, leave
 `migration` unset, omit `app_images.migration`, and explicitly set
@@ -391,8 +359,8 @@ read-only Contents and Actions access. Configure its credentials and source as e
 secrets `PLATFORM_READER_APP_ID`, `PLATFORM_READER_PRIVATE_KEY`,
 `PLATFORM_SOURCE_OWNER`, and `PLATFORM_SOURCE_NAME`. Set
 `STATE_BACKEND_SOURCE_COMMIT`, `FOUNDATION_SOURCE_COMMIT`, `ACCOUNTS_SOURCE_COMMIT`,
-`BILLING_SOURCE_REPOSITORY`, and
-`BILLING_SOURCE_COMMIT` to the exact source repositories and current-main
+`BILLING_MIGRATION_SOURCE_REPOSITORY`, and
+`BILLING_MIGRATION_SOURCE_COMMIT` to the exact source repositories and current-main
 commits. The Identity source is the workflow's own current-main commit. Refresh
 these settings when source changes and never place private configuration,
 source identifiers, or plan contents in public logs or repository files.

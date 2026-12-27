@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, w
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { hash, prepareInputs, selectPrivateInputs, validateEnvironmentInputs } from './development-terraform-plan.mjs';
+import { hash, prepareInputs, validateEnvironmentInputs } from './development-terraform-plan.mjs';
 import { azureStatus, runApply, validateBinding, validatePlanChanges, verifyEnvironmentAvailability } from './development-terraform-apply.mjs';
 
 const subscription = '11111111-2222-3333-4444-555555555555';
@@ -109,78 +109,24 @@ test('binds a recent plan to reviewed metadata, inputs, source, and backend', ()
     assert.throws(() => validateBinding({ ...f.env, EXPECTED_ENVIRONMENT_ID: otherEnvironment }, f.metadata, f.contents, f.prepared, readFileSync(f.lock), created, now));
     const idle = prepareInputs('identity', subscription, f.env.PRIVATE_TFVARS, f.env.PRIVATE_IMPORTS, 'idle');
     assert.throws(() => validateBinding(f.env, f.metadata, f.contents, idle, readFileSync(f.lock), created, now));
-    const stagedEnv = { ...f.env, IDENTITY_INPUT_PROFILE: 'staged', IDENTITY_STAGED_TFVARS: '{"different":true}', IDENTITY_STAGED_IMPORTS: '[]' };
-    const [variables, imports] = selectPrivateInputs(stagedEnv);
-    const staged = prepareInputs('identity', subscription, variables, imports, 'testing');
-    assert.throws(() => validateBinding(stagedEnv, f.metadata, f.contents, staged, readFileSync(f.lock), created, now));
+    const changed = prepareInputs('identity', subscription, '{"different":true}', f.env.PRIVATE_IMPORTS, 'testing');
+    assert.throws(() => validateBinding(f.env, f.metadata, f.contents, changed, readFileSync(f.lock), created, now));
   } finally {
     f.cleanup();
   }
 });
 
-test('binds Identity migration inputs to the reviewed plan and rejects changes', () => {
-  const f = fixture();
-  try {
-    const env = {
-      ...f.env,
-      IDENTITY_INPUT_PROFILE: 'migration',
-      IDENTITY_MIGRATION_TFVARS: f.env.PRIVATE_TFVARS,
-      IDENTITY_MIGRATION_IMPORTS: f.env.PRIVATE_IMPORTS,
-    };
-    const [variables, imports] = selectPrivateInputs(env);
-    const prepared = prepareInputs('identity', subscription, variables, imports, 'testing');
-    const created = new Date().toISOString();
-    validateBinding(env, f.metadata, f.contents, prepared, readFileSync(f.lock), created, Date.now());
-    const changed = prepareInputs('identity', subscription, '{"different":true}', imports, 'testing');
-    assert.throws(() => validateBinding(env, f.metadata, f.contents, changed, readFileSync(f.lock), created, Date.now()));
-  } finally {
-    f.cleanup();
-  }
-});
-
-test('binds Billing staged inputs to the reviewed plan and rejects changes', () => {
-  const f = fixture();
-  try {
-    const stagedEnv = {
-      ...f.env,
-      COMPONENT: 'billing',
-      CAPACITY_MODE: 'not-applicable',
-      BILLING_INPUT_PROFILE: 'staged',
-      BILLING_STAGED_TFVARS: JSON.stringify({ container_app_environment_id: replacement }),
-      BILLING_STAGED_IMPORTS: '[]',
-    };
-    const [variables, imports] = selectPrivateInputs(stagedEnv);
-    const prepared = prepareInputs('billing', subscription, variables, imports, 'not-applicable');
-    const metadata = {
-      ...f.metadata,
-      component: 'billing',
-      variablesSha256: hash(JSON.stringify(prepared.variables)),
-      importsSha256: hash(JSON.stringify(prepared.imports)),
-    };
-    const contents = { ...f.contents, metadata: Buffer.from(JSON.stringify(metadata)) };
-    stagedEnv.APPROVED_METADATA_SHA256 = hash(contents.metadata);
-    const created = new Date().toISOString();
-    validateBinding(stagedEnv, metadata, contents, prepared, readFileSync(f.lock), created, Date.now());
-    const changed = prepareInputs('billing', subscription, '{"different":true}', imports, 'not-applicable');
-    assert.throws(() => validateBinding(stagedEnv, metadata, contents, changed, readFileSync(f.lock), created, Date.now()));
-  } finally {
-    f.cleanup();
-  }
-});
-
-test('rejects applying a Billing migration plan with different staged inputs', () => {
+test('binds Billing inputs to the reviewed plan and rejects changes', () => {
   const f = fixture();
   try {
     const env = {
       ...f.env,
       COMPONENT: 'billing',
       CAPACITY_MODE: 'not-applicable',
-      BILLING_INPUT_PROFILE: 'migration',
-      BILLING_MIGRATION_TFVARS: JSON.stringify({ container_app_environment_id: replacement }),
-      BILLING_MIGRATION_IMPORTS: '[]',
+      PRIVATE_TFVARS: JSON.stringify({ container_app_environment_id: replacement }),
+      PRIVATE_IMPORTS: '[]',
     };
-    const [variables, imports] = selectPrivateInputs(env);
-    const prepared = prepareInputs('billing', subscription, variables, imports, 'not-applicable');
+    const prepared = prepareInputs('billing', subscription, env.PRIVATE_TFVARS, env.PRIVATE_IMPORTS, 'not-applicable');
     const metadata = {
       ...f.metadata,
       component: 'billing',
@@ -191,8 +137,19 @@ test('rejects applying a Billing migration plan with different staged inputs', (
     env.APPROVED_METADATA_SHA256 = hash(contents.metadata);
     const created = new Date().toISOString();
     validateBinding(env, metadata, contents, prepared, readFileSync(f.lock), created, Date.now());
-    const changed = prepareInputs('billing', subscription, '{"different":true}', imports, 'not-applicable');
+    const changed = prepareInputs('billing', subscription, '{"different":true}', env.PRIVATE_IMPORTS, 'not-applicable');
     assert.throws(() => validateBinding(env, metadata, contents, changed, readFileSync(f.lock), created, Date.now()));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('rejects missing private inputs before applying', async () => {
+  const f = fixture();
+  try {
+    for (const name of ['PRIVATE_TFVARS', 'PRIVATE_IMPORTS']) {
+      await assert.rejects(runApply({ ...f.env, [name]: '' }), new RegExp(`Missing required plan configuration: ${name}`));
+    }
   } finally {
     f.cleanup();
   }
@@ -355,30 +312,6 @@ test('applies only the reviewed plan after checking the environment', async () =
     assert.doesNotMatch(messages.join('\n'), /private-access-token|private-plan-text/);
     assert.deepEqual(readdirSync(f.temp), []);
     assert.deepEqual(readdirSync(f.root), ['.terraform.lock.hcl']);
-  } finally {
-    console.log = original;
-    f.cleanup();
-  }
-});
-
-test('applies a plan bound to the staged Identity inputs', async () => {
-  const f = fixture();
-  const commands = [];
-  const uploads = [];
-  const original = console.log;
-  console.log = () => {};
-  try {
-    const staged = {
-      ...f.env,
-      IDENTITY_INPUT_PROFILE: 'staged',
-      IDENTITY_STAGED_TFVARS: f.env.PRIVATE_TFVARS,
-      IDENTITY_STAGED_IMPORTS: f.env.PRIVATE_IMPORTS,
-      PRIVATE_TFVARS: '',
-      PRIVATE_IMPORTS: '',
-    };
-    await runApply(staged, runnerFor(f, commands, uploads), async () => 200);
-    assert.equal(commands.filter(([command, , action]) => command === 'terraform' && action === 'apply').length, 1);
-    assert.deepEqual(uploads, []);
   } finally {
     console.log = original;
     f.cleanup();
