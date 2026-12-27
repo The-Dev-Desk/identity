@@ -274,6 +274,21 @@ run "external_foundation_rejects_another_subscription" {
   expect_failures = [var.external_development_foundation]
 }
 
+run "external_foundation_rejects_invalid_sql_server_id" {
+  command = plan
+
+  variables {
+    environment = "development"
+    external_development_foundation = {
+      workspace_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.OperationalInsights/workspaces/example-shared"
+      key_vault_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.KeyVault/vaults/example-shared"
+      sql_server_id = "/invalid"
+    }
+  }
+
+  expect_failures = [var.external_development_foundation]
+}
+
 run "development_database_adoption" {
   command = plan
 
