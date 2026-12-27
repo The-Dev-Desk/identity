@@ -64,8 +64,6 @@ code units. Organization detail and current-user organization responses include
 it. On `PATCH /v1/organizations/{organizationId}`, an omitted or null
 `description` preserves the existing value; an empty or whitespace-only
 description clears it. The usual authorization and `If-Match` version apply.
-`GET /v1/capabilities` reports `organizationDescriptions` when the API supports
-the field.
 
 #### Recoverable organization creation
 

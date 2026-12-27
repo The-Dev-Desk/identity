@@ -135,11 +135,6 @@ export function Organizations({ api, subject, email, emailVerified, verification
       if (previous?.organizationId && sameOrganizationName(organizationName, previous.organizationName) &&
           confirmedDuplicate !== previous.key)
         throw new Error('Confirm that you want to create a separate organization with this name.')
-      if (!current && descriptionValue) {
-        const capabilities = await api<{ organizationDescriptions?: unknown }>('/capabilities')
-        if (capabilities.organizationDescriptions !== true)
-          throw new Error('Organization descriptions are not supported by this service yet. Try again after it is updated.')
-      }
       if (previous?.organizationId) {
         try {
           await api(`/organization-creation-attempt/${encodeURIComponent(previous.key)}?completed=true`, { method: 'DELETE' })

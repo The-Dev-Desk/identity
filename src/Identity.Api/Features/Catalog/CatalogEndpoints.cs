@@ -32,7 +32,7 @@ internal static class CatalogEndpoints
                 accountDeletionMapped && app.Environment.IsDevelopment() && DevelopmentAccountDeletionEndpoints.Available(gate),
                 organizationRuntime is not null && await organizationRuntime.IsOrganizationPurgeEnabledAsync(context.RequestAborted),
                 ssoSetupEnabled, DisplayName: true,
-                app.Configuration.GetValue<bool>("Iam:ManagedVerificationEnabled"), OrganizationDescriptions: true,
+                app.Configuration.GetValue<bool>("Iam:ManagedVerificationEnabled"),
                 Images: imagesEnabled));
         })
             .WithSummary("Get enabled API capabilities")

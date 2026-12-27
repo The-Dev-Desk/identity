@@ -79,7 +79,6 @@ it('sends and recovers the description from the saved creation attempt', async (
   const api: ApiRequest = async <T,>(path: string, options?: Parameters<ApiRequest>[1]) => {
     calls(path, options)
     if (path === '/me') return { id: 'user' } as T
-    if (path === '/capabilities') return { organizationDescriptions: true } as T
     if (path === '/organization-creation-attempt') return options?.method === 'POST'
       ? { started: true, attempt: { key: 'attempt', organizationName: 'Example', description: 'Shared work', onboarding: false, organizationId: null } } as T
       : { attempt: null } as T
@@ -101,6 +100,7 @@ it('sends and recovers the description from the saved creation attempt', async (
   expect(calls).toHaveBeenCalledWith('/organizations', expect.objectContaining({
     body: { organizationName: 'Example', description: 'Shared work' }, idempotencyKey: 'attempt',
   }))
+  expect(calls).not.toHaveBeenCalledWith('/capabilities', expect.anything())
 })
 
 it('opens a new creation form after a successful creation and closes the previous attempt on submission', async () => {
@@ -257,30 +257,11 @@ it('shows only the rate limit error when creating a different organization and a
   expect(await screen.findByText('Opened')).toBeTruthy()
 })
 
-it('does not start a described organization on an older API', async () => {
-  const calls = vi.fn()
-  const api: ApiRequest = async <T,>(path: string, options?: Parameters<ApiRequest>[1]) => {
-    calls(path, options)
-    if (path === '/me') return { id: 'user' } as T
-    if (path === '/capabilities') return {} as T
-    if (path === '/organization-creation-attempt') return { attempt: null } as T
-    throw new Error(`Unexpected request: ${path}`)
-  }
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><MemoryRouter><Organizations api={api} subject="user" emailVerified createRequested /></MemoryRouter></QueryClientProvider>)
-  fireEvent.change(await screen.findByRole('textbox', { name: 'Organization name' }), { target: { value: 'Example' } })
-  fireEvent.change(screen.getByRole('textbox', { name: 'Description (optional)' }), { target: { value: 'Shared work' } })
-  fireEvent.click(screen.getByRole('button', { name: 'Create organization' }))
-  expect(await screen.findByText(/descriptions are not supported by this service yet/i)).toBeTruthy()
-  expect(calls).not.toHaveBeenCalledWith('/organization-creation-attempt', expect.objectContaining({ method: 'POST' }))
-})
-
 it('discards an attempt that did not retain the requested description', async () => {
   const calls = vi.fn()
   const api: ApiRequest = async <T,>(path: string, options?: Parameters<ApiRequest>[1]) => {
     calls(path, options)
     if (path === '/me') return { id: 'user' } as T
-    if (path === '/capabilities') return { organizationDescriptions: true } as T
     if (path === '/organization-creation-attempt') return options?.method === 'POST'
       ? { started: true, attempt: { key: 'attempt', organizationName: 'Example', onboarding: false, organizationId: null } } as T
       : { attempt: null } as T
