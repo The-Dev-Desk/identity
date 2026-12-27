@@ -104,7 +104,7 @@ it('waits for permissions before rendering a requested section', async () => {
   const api: ApiRequest = async <T,>(path: string) => {
     if (path === '/me/organizations/org') return { id: 'org', name: 'Example', role: 'Owner' } as T
     if (path === '/roles') return await new Promise<unknown>((resolve) => { resolveRoles = resolve }) as T
-    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1 } as T
+    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1, description: null } as T
     if (path.startsWith('/users?')) return { items: [], nextCursor: null } as T
     if (path === '/capabilities') return { invitationsEnabled: false } as T
     throw new Error(`Unexpected request: ${path}`)
@@ -123,7 +123,7 @@ it('waits for permissions before rendering a requested section', async () => {
 it('opens linked settings and restores the selected section with browser history', async () => {
   const api: ApiRequest = async <T,>(path: string) => {
     if (path === '/me/organizations/org') return { id: 'org', name: 'Example', role: 'Owner' } as T
-    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1 } as T
+    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1, description: null } as T
     if (path.startsWith('/users?')) return { items: [], nextCursor: null } as T
     if (path === '/roles') return [{ code: 'Owner', permissions: ['organization.write', 'audit.read'] }] as T
     if (path === '/capabilities') return { invitationsEnabled: false } as T
@@ -152,7 +152,7 @@ it('opens linked settings and restores the selected section with browser history
 it('organizes member actions and administration into accessible sections', async () => {
   const api: ApiRequest = async <T,>(path: string) => {
     if (path === '/me/organizations/org') return { id: 'org', name: 'Example', role: 'Owner' } as T
-    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1 } as T
+    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1, description: null } as T
     if (path.startsWith('/users?')) return { items: [
       { id: 'owner', email: 'owner@example.test', status: 'active' },
       { id: 'member', email: 'member@example.test', status: 'active' },
@@ -571,7 +571,7 @@ it.each(['completed', 'pending'] as const)('does not retain an invitation confir
       { id: 'member', code: 'Member', permissions: [] },
     ] as T
     if (path === '/capabilities') return { invitationsEnabled: true } as T
-    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1 } as T
+    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 1, description: null } as T
     if (path === '/invitations' && options?.method === 'POST') {
       if (timing === 'pending') await new Promise<void>(resolve => { finish = resolve })
       return {} as T
