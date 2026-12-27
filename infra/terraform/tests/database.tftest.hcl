@@ -82,7 +82,7 @@ mock_provider "azurerm" {
 mock_provider "azapi" {
   mock_resource "azapi_resource" {
     defaults = {
-      id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.Sql/servers/example/databases/Identity"
+      id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-rg/providers/Microsoft.Sql/servers/exampledev1234-sql/databases/Identity"
     }
   }
   override_data {
@@ -2602,6 +2602,13 @@ run "legacy_managed_database" {
   module {
     source = "./tests/fixtures/legacy_database"
   }
+
+  override_resource {
+    target = azapi_resource.database
+    values = {
+      id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.Sql/servers/example/databases/Identity"
+    }
+  }
 }
 
 run "legacy_sql_server" {
@@ -2632,7 +2639,9 @@ run "managed_database_state_moves_without_replacement" {
   state_key = "legacy-database"
 
   variables {
-    environment = "development"
+    environment         = "development"
+    resource_group_name = "example"
+    resource_names      = { database = "example" }
   }
 
   override_resource {

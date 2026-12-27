@@ -37,6 +37,11 @@ resource "azapi_resource" "database" {
 
   lifecycle {
     prevent_destroy = true
+
+    postcondition {
+      condition     = lower(self.id) == lower(local.database_resource_id)
+      error_message = "The managed database ID differs from the configured Identity database; migrate it separately before changing servers."
+    }
   }
 }
 
