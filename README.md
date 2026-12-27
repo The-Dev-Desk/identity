@@ -18,8 +18,10 @@ through SendGrid.
 3. Configure and run the [React SPA](web/README.md).
 4. Configure [managed verification](docs/identity/auth0.md#optional-managed-verification-handoff)
    and, for invitations, [SendGrid and Key Vault](docs/identity/invitations.md).
-5. For Azure, review the [Terraform guide](https://the-dev-desk.github.io/platform/azure/terraform/). It is
-   not yet verified for deployment or adoption.
+5. For Azure, review the [development handoff](docs/identity/azure-development.md)
+   and [Terraform guide](https://the-dev-desk.github.io/platform/azure/terraform/).
+   A development deployment exists, but clean provisioning and end-to-end
+   integration still require verification.
 
 For optional profile photos and organization logos, configure
 [local image storage](https://the-dev-desk.github.io/platform/identity/local-development/#local-blob-storage-emulator)
