@@ -14,6 +14,7 @@ mock_provider "azurerm" {
     defaults = {
       id                          = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.Sql/servers/example-shared"
       fully_qualified_domain_name = "example-shared.database.windows.net"
+      location                    = "West US 3"
     }
   }
   mock_resource "azurerm_log_analytics_workspace" {
@@ -82,7 +83,7 @@ mock_provider "azurerm" {
 mock_provider "azapi" {
   mock_resource "azapi_resource" {
     defaults = {
-      id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.Sql/servers/example/databases/Identity"
+      id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-rg/providers/Microsoft.Sql/servers/exampledev1234-sql/databases/Identity"
     }
   }
   override_data {
@@ -126,6 +127,66 @@ variables {
     start_date     = format("%s-01T00:00:00Z", formatdate("YYYY-MM", timestamp()))
     contact_emails = ["mvp-alerts@example.invalid"]
   }
+}
+
+run "external_sql_rejects_wrong_region" {
+  command = plan
+
+  variables {
+    environment = "development"
+    external_development_foundation = {
+      workspace_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.OperationalInsights/workspaces/example-shared"
+      key_vault_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.KeyVault/vaults/example-shared"
+      sql_server_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.Sql/servers/example-shared"
+    }
+  }
+
+  override_data {
+    target = data.azurerm_mssql_server.external[0]
+    values = { location = "eastus" }
+  }
+
+  expect_failures = [data.azurerm_mssql_server.external]
+}
+
+run "external_sql_rejects_fqdn_mismatch" {
+  command = plan
+
+  variables {
+    environment = "development"
+    external_development_foundation = {
+      workspace_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.OperationalInsights/workspaces/example-shared"
+      key_vault_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.KeyVault/vaults/example-shared"
+      sql_server_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.Sql/servers/example-shared"
+    }
+  }
+
+  override_data {
+    target = data.azurerm_mssql_server.external[0]
+    values = { fully_qualified_domain_name = "other.database.windows.net" }
+  }
+
+  expect_failures = [data.azurerm_mssql_server.external]
+}
+
+run "external_sql_rejects_server_id_mismatch" {
+  command = plan
+
+  variables {
+    environment = "development"
+    external_development_foundation = {
+      workspace_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.OperationalInsights/workspaces/example-shared"
+      key_vault_id  = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.KeyVault/vaults/example-shared"
+      sql_server_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.Sql/servers/example-shared"
+    }
+  }
+
+  override_data {
+    target = data.azurerm_mssql_server.external[0]
+    values = { id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared/providers/Microsoft.Sql/servers/other" }
+  }
+
+  expect_failures = [data.azurerm_mssql_server.external]
 }
 
 run "development_database_uses_free_limit" {
@@ -2617,6 +2678,13 @@ run "legacy_managed_database" {
   module {
     source = "./tests/fixtures/legacy_database"
   }
+
+  override_resource {
+    target = azapi_resource.database
+    values = {
+      id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.Sql/servers/example/databases/Identity"
+    }
+  }
 }
 
 run "legacy_sql_server" {
@@ -2647,7 +2715,9 @@ run "managed_database_state_moves_without_replacement" {
   state_key = "legacy-database"
 
   variables {
-    environment = "development"
+    environment         = "development"
+    resource_group_name = "example"
+    resource_names      = { database = "example" }
   }
 
   override_resource {
