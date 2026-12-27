@@ -16,7 +16,7 @@ import { SearchIndicator } from './SearchIndicator'
 import { usePagedSearch } from './usePagedSearch'
 
 type Membership = { id: string; userId: string; role: string; isActive: boolean; version: number }
-type VersionedOrganization = { id: string; name: string; version: number; description?: string | null }
+type VersionedOrganization = { id: string; name: string; version: number; description: string | null }
 type Invitation = { id: string; email: string; role: string; expiresAt: string; status: string; version: number }
 type AuditRecord = { id: string; action: string; actorType: string; actorId: string; actorEmail?: string | null; targetType: string; targetId: string; affectedEmail?: string | null; occurredAt: string; reason: string | null }
 type AdminProps = { api: ApiRequest; subject: string; organization: Organization; roles: Role[]; permissions: string[]; users: TenantUser[]; invitationsEnabled: boolean; ssoSetupEnabled?: boolean }
@@ -194,7 +194,12 @@ function OrganizationSettings({ api, subject, organization, permissions, ssoSetu
   const [transferVersion, setTransferVersion] = useState<number | null>(null)
   const detail = useQuery({
     queryKey: ['organization-detail', subject, organization.id],
-    queryFn: () => api<VersionedOrganization>(`/organizations/${organization.id}`, { tenantId: organization.id }),
+    queryFn: async () => {
+      const result = await api<VersionedOrganization>(`/organizations/${organization.id}`, { tenantId: organization.id })
+      if (!result || !Object.hasOwn(result, 'description') || (result.description !== null && typeof result.description !== 'string'))
+        throw new Error('Invalid organization details response')
+      return result
+    },
   })
   const ownerCandidates = useQuery({
     queryKey: ['users', subject, organization.id, 'owner-candidates', ownerSearch.search, ownerSearch.cursor],
@@ -215,7 +220,7 @@ function OrganizationSettings({ api, subject, organization, permissions, ssoSetu
     event.preventDefault()
     if (nameVersion !== null) action.mutate(
       { path: `/organizations/${organization.id}`, method: 'PATCH', version: nameVersion,
-        body: { name: name.trim(), ...(detail.data && 'description' in detail.data ? { description: description.trim() } : {}) } },
+        body: { name: name.trim(), description: description.trim() } },
       { onSuccess: () => setNameVersion(null) },
     )
   }
@@ -236,8 +241,6 @@ function OrganizationSettings({ api, subject, organization, permissions, ssoSetu
                 setName(event.target.value)
               }} slotProps={{ htmlInput: { maxLength: 200 } }} />
               <TextField label="Description (optional)" multiline minRows={3}
-                disabled={!('description' in detail.data)}
-                helperText={!('description' in detail.data) ? 'Descriptions are not supported by this service yet.' : undefined}
                 value={nameVersion === null ? detail.data.description ?? '' : description}
                 onChange={(event) => {
                   if (nameVersion === null) { setNameVersion(detail.data.version); setName(detail.data.name) }

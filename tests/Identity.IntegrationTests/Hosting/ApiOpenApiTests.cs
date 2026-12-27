@@ -213,6 +213,8 @@ public sealed class ApiOpenApiTests
         Assert.False(capabilities?.AccountDeletion);
         Assert.False(capabilities?.OrganizationDeletion);
         Assert.Equal(managedVerificationEnabled, capabilities?.ManagedVerification);
+        using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.False(payload.RootElement.TryGetProperty("organizationDescriptions", out _));
 
         factory.Services.GetRequiredService<IConfiguration>()["Images:Enabled"] = "true";
         using var updatedResponse = await client.GetAsync("/v1/capabilities");

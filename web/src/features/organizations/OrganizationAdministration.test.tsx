@@ -15,13 +15,14 @@ const roles = [{ id: 'owner', code: 'Owner', permissions }, { id: 'user', code: 
 const users = [{ id: 'user-1', displayName: 'Alex', email: 'alex@example.test', status: 'active', version: 3 }]
 const organization = { id: 'org', name: 'Example', membershipId: 'owner-member', role: 'Owner' }
 
-function setup(grants = permissions, mutationError?: ApiError, roleCatalog = roles, currentRole = 'Owner') {
+function setup(grants = permissions, mutationError?: ApiError, roleCatalog = roles, currentRole = 'Owner',
+  detail: object = { id: 'org', name: 'Example', version: 2, description: null }) {
   const mockApi = vi.fn(async (path: string, options?: Parameters<ApiRequest>[1]) => {
     if (options?.method) {
       if (mutationError) throw mutationError
       return {}
     }
-    if (path === '/organizations/org') return { id: 'org', name: 'Example', version: 2, description: null }
+    if (path === '/organizations/org') return detail
     if (path.startsWith('/users?')) return { items: users, nextCursor: null }
     if (path.startsWith('/memberships?')) return { items: [{ id: 'member-1', userId: 'user-1', role: 'User', isActive: true, version: 3 }], nextCursor: null }
     if (path.startsWith('/invitations?')) return {
@@ -90,6 +91,12 @@ it('updates the description without changing the organization name', async () =>
   const confirmation = (await screen.findByText('Changes saved.')).closest<HTMLElement>('[role="alert"]')!
   fireEvent.click(within(confirmation).getByRole('button', { name: 'Close' }))
   await waitFor(() => expect(screen.queryByText('Changes saved.')).toBeNull())
+})
+
+it('rejects organization details without a description field', async () => {
+  setup(permissions, undefined, roles, 'Owner', { id: 'org', name: 'Example', version: 2 })
+  expect(await screen.findByText(/Invalid organization details response/)).toBeTruthy()
+  expect(screen.queryByRole('textbox', { name: 'Organization name' })).toBeNull()
 })
 
 it('allows cancelling a transfer and shows transfer errors inside the dialog', async () => {
