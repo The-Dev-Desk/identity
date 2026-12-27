@@ -34,6 +34,7 @@ Auth0 for hosted authentication.
 ## More guides
 
 - [Invitations](invitations.md): configure invitation delivery.
+- [Azure development handoff](azure-development.md): coordinate Identity deployment and shared resources.
 - [Production readiness](production-readiness.md): review release gates.
 - [Contributing](contributing.md): work on the codebase.
 
