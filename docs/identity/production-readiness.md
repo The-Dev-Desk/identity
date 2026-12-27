@@ -194,6 +194,13 @@ access to the plan container, state-locking access, and only the Azure resource
 permissions required by the reviewed changes. Its `DIAGNOSTIC_ACCOUNT` and
 `DIAGNOSTIC_CONTAINER` must identify separate restricted writable storage.
 
+Before retiring state blobs, the protected `audit-development-state-keys`
+workflow can compare a JSON array of candidate key names with the plan and
+apply environments' state key settings without displaying their values. Both
+environment jobs require approval. A successful audit does not prove a state is
+empty, unlocked, or unused by other workflows or operators; verify those
+conditions and blob history separately before deletion.
+
 Provide `STATE_BACKEND_GROUP_TFVARS`, `STATE_BACKEND_TFVARS`, `FOUNDATION_TFVARS`, `ACCOUNTS_TFVARS`,
 `IDENTITY_STAGED_TFVARS`, and `BILLING_MIGRATION_TFVARS` as private JSON objects, and
 `STATE_BACKEND_GROUP_IMPORTS`, `STATE_BACKEND_IMPORTS`, `FOUNDATION_IMPORTS`, `ACCOUNTS_IMPORTS`,
