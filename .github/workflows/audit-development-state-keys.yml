@@ -1,0 +1,49 @@
+name: Audit development state key references
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_state_keys:
+        description: JSON array of state key names proposed for retirement
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: development-terraform
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [development-terraform-plan, development-terraform-apply]
+    environment: ${{ matrix.environment }}
+    concurrency:
+      group: development-deployment
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Checkout reviewed audit
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Check protected state key references
+        env:
+          CANDIDATE_STATE_KEYS: ${{ inputs.candidate_state_keys }}
+          STATE_BACKEND_GROUP_STATE_KEY: ${{ secrets.STATE_BACKEND_GROUP_STATE_KEY }}
+          STATE_BACKEND_STATE_KEY: ${{ secrets.STATE_BACKEND_STATE_KEY }}
+          STATE_RECOVERY_GROUP_STATE_KEY: ${{ secrets.STATE_RECOVERY_GROUP_STATE_KEY }}
+          STATE_RECOVERY_STATE_KEY: ${{ secrets.STATE_RECOVERY_STATE_KEY }}
+          FOUNDATION_STATE_KEY: ${{ secrets.FOUNDATION_STATE_KEY }}
+          ACCOUNTS_STATE_KEY: ${{ secrets.ACCOUNTS_STATE_KEY }}
+          IDENTITY_STATE_KEY: ${{ secrets.IDENTITY_STATE_KEY }}
+          BILLING_STATE_KEY: ${{ secrets.BILLING_STATE_KEY }}
+        run: node infra/audit-development-state-keys.mjs
