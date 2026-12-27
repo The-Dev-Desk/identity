@@ -32,7 +32,9 @@ with future products belongs to Platform. The input does not adopt the vault
 or configure its networking. Identity owns its database, not the shared
 server. Set `manage_external_development_sql_network_rule = false` only after
 the Accounts root owns the rule and any previous ownership is reconciled.
-Confirm Entra-only SQL authentication, network paths, and permissions.
+The referenced SQL server must match its configured ID and Azure SQL hostname
+and be in the Identity region. Confirm Entra-only SQL authentication, network
+paths, and permissions.
 
 Do not switch an existing deployment by simply changing these inputs. Data
 transfer, state ownership, network-rule ownership, rollback, and imports

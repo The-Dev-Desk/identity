@@ -12,6 +12,7 @@ mock_provider "azurerm" {
     defaults = {
       id                          = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/shared-rg/providers/Microsoft.Sql/servers/example-shared"
       fully_qualified_domain_name = "example-shared.database.windows.net"
+      location                    = "westus3"
     }
   }
   mock_resource "azurerm_log_analytics_workspace" {
