@@ -202,7 +202,9 @@ Provide `STATE_BACKEND_GROUP_TFVARS`, `STATE_BACKEND_TFVARS`, `FOUNDATION_TFVARS
 additional imports are needed. Inputs must use versioned secret references,
 not credential values. Imports must be supplied explicitly; review state
 ownership and every import before planning. A saved plan is sensitive even
-when inputs contain only references.
+when inputs contain only references. If an existing Identity database must be
+imported, use its Azure resource ID with the indexed address
+`azapi_resource.database[0]` and review all configuration changes before apply.
 
 For an independently managed recovery account, `state-recovery-group` and
 `state-recovery` reuse the same roots and guards with separate
