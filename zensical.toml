@@ -27,6 +27,7 @@ nav = [
     ] },
     { "Operations" = [
       { "Operations and deployment" = "https://docs.thedevdesk.com/platform/identity/operations/" },
+      { "Azure development handoff" = "azure-development.md" },
       { "Production readiness" = "production-readiness.md" },
     ] },
     { "Contributing" = [
