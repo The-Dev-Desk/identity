@@ -106,6 +106,12 @@ the expected repository, workflow, revision and runner before deployment;
 images published before this change need to be republished. An attestation is
 not proof that application configuration or the workflow itself is safe.
 
+The development web build accepts `VITE_BILLING_ENABLED=true` only with
+`VITE_DEPLOYMENT_ENVIRONMENT=development`; the workflow fixes that environment
+and defaults the flag off. The production web build explicitly fixes
+`VITE_DEPLOYMENT_ENVIRONMENT=production` and `VITE_BILLING_ENABLED=false`.
+Neither build flag changes Billing authorization or its recent-MFA gate.
+
 The `Review development Terraform plan` workflow is plan-only. It requires the
 protected `development-terraform-plan` environment, with required approval,
 administrator bypass disabled, and only `main` allowed. It checks out the
