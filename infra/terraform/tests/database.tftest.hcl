@@ -29,7 +29,7 @@ mock_provider "azurerm" {
   mock_resource "azurerm_user_assigned_identity" {
     override_during = plan
     defaults = {
-      id           = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/example"
+      id           = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/resourceGroups/providers/Microsoft.ManagedIdentity/userAssignedIdentities/example"
       principal_id = "00000000-0000-0000-0000-000000000001"
       client_id    = "00000000-0000-0000-0000-000000000002"
       tenant_id    = "00000000-0000-0000-0000-000000000000"
@@ -1081,6 +1081,14 @@ run "development_migration_without_application_workloads" {
       azapi_resource.migration_job[0].body.properties.configuration.replicaRetryLimit == 0
     )
     error_message = "Standalone development migration must deploy only its manual job and its secret grants."
+  }
+
+  assert {
+    condition = (
+      azapi_resource.migration_job[0].body.properties.configuration.identitySettings[0].identity ==
+      "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/resourceGroups/providers/Microsoft.ManagedIdentity/userAssignedIdentities/example"
+    )
+    error_message = "The migration job identity setting must match Azure's resource group casing."
   }
 }
 
