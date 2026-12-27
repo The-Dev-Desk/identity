@@ -136,6 +136,11 @@ run "development_database_uses_free_limit" {
   }
 
   assert {
+    condition     = output.api_ingress_fqdn == null
+    error_message = "The internal API hostname must be null when application images are not configured."
+  }
+
+  assert {
     condition = (
       azapi_resource.database[0].body.properties.useFreeLimit == true &&
       azapi_resource.database[0].body.properties.freeLimitExhaustionBehavior == "AutoPause" &&
@@ -996,6 +1001,19 @@ run "development_workloads_keep_api_private" {
       password_secret_name    = "registry-password"
       password_secret_version = "00000000000000000000000000000000"
     }
+  }
+
+  override_resource {
+    target          = azurerm_container_app.api[0]
+    override_during = plan
+    values = {
+      ingress = { fqdn = "api.example.invalid" }
+    }
+  }
+
+  assert {
+    condition     = output.api_ingress_fqdn == "api.example.invalid"
+    error_message = "The API hostname output must come from the deployed API ingress."
   }
 
   assert {
