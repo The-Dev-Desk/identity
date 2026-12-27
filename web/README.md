@@ -1,10 +1,9 @@
 # Identity web
 
-The earlier MVP scope and stack are in [PLAN.md](PLAN.md); the
-[account and organization portal plan](../ORGANIZATION-PORTAL-PLAN.md) records
-the later implementation and remaining release checks. This is a pre-release
-React SPA; it is not ready to protect real users or data. The API remains the
-authority for authentication evidence, permissions, and tenant isolation.
+This is a pre-release React SPA; it is not ready to protect real users or data.
+See the [readiness checklist](../docs/identity/production-readiness.md) for
+remaining release checks. The API remains the authority for authentication
+evidence, permissions, and tenant isolation.
 
 ## Branding
 

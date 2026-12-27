@@ -186,11 +186,7 @@ function environmentId(id, subscription) {
 }
 
 export function validateEnvironmentInputs(env, variables) {
-  environmentId(env.LEGACY_ENVIRONMENT_ID, env.ARM_SUBSCRIPTION_ID);
   environmentId(env.EXPECTED_ENVIRONMENT_ID, env.ARM_SUBSCRIPTION_ID);
-  if (env.LEGACY_ENVIRONMENT_ID.toLowerCase() === env.EXPECTED_ENVIRONMENT_ID.toLowerCase()) {
-    throw new Error('The legacy and replacement environments must be distinct.');
-  }
   if (env.COMPONENT === 'foundation' || stateBackendComponents.includes(env.COMPONENT)) return;
   let configured;
   if (env.COMPONENT === 'accounts') {
@@ -201,7 +197,7 @@ export function validateEnvironmentInputs(env, variables) {
       : variables.container_app_environment_id;
   }
   if (typeof configured !== 'string' || configured.toLowerCase() !== env.EXPECTED_ENVIRONMENT_ID.toLowerCase()) {
-    throw new Error('Terraform inputs do not target the reviewed replacement environment.');
+    throw new Error('Terraform inputs do not target the reviewed environment.');
   }
 }
 
@@ -290,7 +286,7 @@ export function runPlan(env = process.env, runner = spawnSync) {
     'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_OUTPUT', 'RUNNER_TEMP', 'GH_TOKEN',
     'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID',
     'STATE_ACCOUNT', 'STATE_CONTAINER', 'STATE_KEY', 'PLAN_ACCOUNT', 'PLAN_CONTAINER',
-    'PRIVATE_TFVARS', 'PRIVATE_IMPORTS', 'LEGACY_ENVIRONMENT_ID', 'EXPECTED_ENVIRONMENT_ID',
+    'PRIVATE_TFVARS', 'PRIVATE_IMPORTS', 'EXPECTED_ENVIRONMENT_ID',
   ]);
   if (!/^[0-9]+$/.test(env.GITHUB_RUN_ID) || !/^[0-9]+$/.test(env.GITHUB_RUN_ATTEMPT)) {
     throw new Error('Invalid workflow run identity.');
@@ -348,7 +344,6 @@ export function runPlan(env = process.env, runner = spawnSync) {
       importsSha256: hash(readFileSync(importFile)),
       backendSha256: hash(JSON.stringify([env.ARM_SUBSCRIPTION_ID, env.STATE_ACCOUNT, env.STATE_CONTAINER, env.STATE_KEY])),
       lockSha256: hash(readFileSync(path.join(root, '.terraform.lock.hcl'))),
-      legacyEnvironmentId: env.LEGACY_ENVIRONMENT_ID,
       expectedEnvironmentId: env.EXPECTED_ENVIRONMENT_ID,
     }), { mode: 0o600 });
     upload(env, binary, `${prefix}.tfplan`, log, runner);

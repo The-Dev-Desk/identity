@@ -130,6 +130,5 @@ jobs:
           BILLING_STAGED_IMPORTS: ${{ inputs.component == 'billing' && secrets.BILLING_STAGED_IMPORTS || '' }}
           BILLING_MIGRATION_TFVARS: ${{ inputs.component == 'billing' && secrets.BILLING_MIGRATION_TFVARS || '' }}
           BILLING_MIGRATION_IMPORTS: ${{ inputs.component == 'billing' && secrets.BILLING_MIGRATION_IMPORTS || '' }}
-          LEGACY_ENVIRONMENT_ID: ${{ secrets.LEGACY_ENVIRONMENT_ID }}
           EXPECTED_ENVIRONMENT_ID: ${{ secrets.EXPECTED_ENVIRONMENT_ID }}
         run: node infra/development-terraform-plan.mjs
