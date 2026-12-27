@@ -8,6 +8,7 @@ using Identity.Application.Features.Organizations.Create;
 using Identity.Infrastructure.Persistence.Auditing;
 using Identity.Infrastructure.Persistence.Entities;
 using Identity.Infrastructure.Persistence.Idempotency;
+using Identity.Infrastructure.Persistence.Organizations.Create;
 using Xunit;
 
 namespace Identity.IntegrationTests.Persistence;
@@ -15,6 +16,18 @@ namespace Identity.IntegrationTests.Persistence;
 /// <summary>Tests serialization, hashing, replay, and audit-record persistence helpers.</summary>
 public sealed class PersistenceHelpersTests
 {
+    /// <summary>Includes the optional description in all organization creation hashes.</summary>
+    [Fact]
+    public void OrganizationCreationHashUsesCompleteInput()
+    {
+        var withoutDescription = OrganizationCreationAttempts.HashRequest("Example", null);
+
+        Assert.Equal(withoutDescription, OrganizationCreationAttempts.HashRequest("Example", null));
+        Assert.NotEqual(SHA256.HashData("Example"u8), withoutDescription);
+        Assert.NotEqual(withoutDescription, OrganizationCreationAttempts.HashRequest("Example", ""));
+        Assert.NotEqual(withoutDescription, OrganizationCreationAttempts.HashRequest("Other", null));
+    }
+
     /// <summary>Preserves idempotency hashes, replay JSON, and expiration when creating a record.</summary>
     [Fact]
     public void IdempotencyRecordPreservesHashReplayJsonAndExpiration()

@@ -83,14 +83,12 @@ internal static class OrganizationCreationAttempts
         return attempt.ExpiresAt;
     }
 
-    /// <summary>Hashes creation input while preserving hashes for legacy requests without a description.</summary>
+    /// <summary>Hashes the complete organization creation input.</summary>
     /// <param name="name">The normalized organization name.</param>
     /// <param name="description">The normalized description, if provided.</param>
     /// <returns>The request hash.</returns>
     internal static byte[] HashRequest(string name, string? description) =>
-        SHA256.HashData(description is null
-            ? Encoding.UTF8.GetBytes(name)
-            : Encoding.UTF8.GetBytes("\0" + JsonSerializer.Serialize(new[] { name, description })));
+        SHA256.HashData(Encoding.UTF8.GetBytes("\0" + JsonSerializer.Serialize(new[] { name, description })));
 
     /// <summary>Creates an immutable attempt record.</summary>
     /// <param name="principal">The principal hash.</param>

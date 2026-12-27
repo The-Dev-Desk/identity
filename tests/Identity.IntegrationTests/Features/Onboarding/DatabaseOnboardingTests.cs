@@ -129,15 +129,6 @@ public sealed class DatabaseOnboardingTests(DatabaseFixture fixture)
         Assert.Equal(attempts[0], attempts[1]);
         var attempt = attempts[0];
         Assert.True(attempt.Onboarding);
-        var legacyJson = System.Text.Json.JsonSerializer.Serialize(new
-        {
-            attempt.Key, attempt.OrganizationName, attempt.Onboarding, attempt.ExpiresAt, attempt.OrganizationId
-        }, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
-        await using (var legacyDb = fixture.CreateContext())
-        {
-            await legacyDb.IdempotencyRecords.Where(x => x.Key == attempt.Key)
-                .ExecuteUpdateAsync(update => update.SetProperty(x => x.ResponseJson, legacyJson));
-        }
         var results = await Task.WhenAll(Create(profile, attempt.OrganizationName, attempt.Key),
             Create(profile, attempt.OrganizationName, attempt.Key));
         Assert.Equal(results[0], results[1]);
