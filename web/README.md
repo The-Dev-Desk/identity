@@ -342,9 +342,8 @@ site is a public entry point, not an authorization boundary. A role in an
 existing organization does not control creation of an independent organization.
 
 The invitation form uses the authenticated `/v1/capabilities` response to
-check whether invitation routes are enabled. Deploy or restart the updated API
-before the updated SPA; an older API cannot answer that check, so the SPA
-shows an availability error instead of offering a form that may not work.
+check whether invitation routes are enabled. If the check fails, the SPA shows
+an availability error instead of offering a form that may not work.
 This capability reports route configuration, not guaranteed email delivery.
 
 ## Organization administration
@@ -404,7 +403,6 @@ added during creation or edited in General. Creation recovery retains the
 original description. Apply the organization-description database migration
 using the deployment's migration process and deploy the updated API before the
 SPA; the migration refuses rollback while descriptions exist.
-The SPA reports when an older API does not support descriptions.
 
 The organization page shows actions according to the current role's permissions.
 On the **Members** page, authorized users can edit roles or remove eligible
