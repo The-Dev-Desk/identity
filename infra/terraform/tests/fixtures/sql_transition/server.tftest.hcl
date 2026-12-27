@@ -35,11 +35,11 @@ variables {
   container_apps_subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example-rg/providers/Microsoft.Network/virtualNetworks/example/subnets/apps"
 }
 
-run "legacy_server" {
+run "managed_server" {
   command   = apply
   state_key = "server"
   module {
-    source = "./tests/fixtures/legacy_sql_server"
+    source = "./tests/fixtures/managed_sql_server"
   }
 }
 

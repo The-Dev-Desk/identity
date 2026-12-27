@@ -75,7 +75,6 @@ export function validateBinding(env, metadata, contents, prepared, lock, created
       metadata.importsSha256 !== hash(JSON.stringify(prepared.imports)) ||
       metadata.backendSha256 !== hash(JSON.stringify([env.ARM_SUBSCRIPTION_ID, env.STATE_ACCOUNT, env.STATE_CONTAINER, env.STATE_KEY])) ||
       metadata.lockSha256 !== hash(lock) ||
-      metadata.legacyEnvironmentId !== env.LEGACY_ENVIRONMENT_ID ||
       metadata.expectedEnvironmentId !== env.EXPECTED_ENVIRONMENT_ID) {
     throw new Error('The saved plan, reviewed metadata, source, inputs, or backend do not match.');
   }
@@ -113,7 +112,7 @@ export function azureStatus(id, token, timeoutMs = 20_000, requestFn = request) 
   });
 }
 
-export async function verifyNoOverlap(env, runner, log, status) {
+export async function verifyEnvironmentAvailability(env, runner, log, status) {
   const tokenResult = runner('az', [
     'account', 'get-access-token', '--resource', 'https://management.azure.com/',
     '--query', 'accessToken', '--output', 'tsv',
@@ -123,11 +122,9 @@ export async function verifyNoOverlap(env, runner, log, status) {
     throw new Error('Azure environment verification authentication failed.');
   }
   const token = tokenResult.stdout.trim();
-  const legacy = await status(env.LEGACY_ENVIRONMENT_ID, token);
-  if (legacy !== 404) throw new Error('The old environment still exists or its absence could not be verified.');
-  const replacement = await status(env.EXPECTED_ENVIRONMENT_ID, token);
-  if (['accounts', 'foundation', ...stateBackendComponents].includes(env.COMPONENT) ? ![200, 404].includes(replacement) : replacement !== 200) {
-    throw new Error('The replacement environment is unavailable or its status could not be verified.');
+  const environment = await status(env.EXPECTED_ENVIRONMENT_ID, token);
+  if (['accounts', 'foundation', ...stateBackendComponents].includes(env.COMPONENT) ? ![200, 404].includes(environment) : environment !== 200) {
+    throw new Error('The reviewed environment is unavailable or its status could not be verified.');
   }
 }
 
@@ -140,7 +137,7 @@ export async function runApply(env = process.env, runner = spawnSync, status = a
     'STATE_ACCOUNT', 'STATE_CONTAINER', 'STATE_KEY', 'PLAN_ACCOUNT', 'PLAN_CONTAINER',
     'DIAGNOSTIC_ACCOUNT', 'DIAGNOSTIC_CONTAINER', 'PRIVATE_TFVARS', 'PRIVATE_IMPORTS',
     'APPROVED_PLAN_RUN', 'APPROVED_PLAN_SHA256',
-    'APPROVED_METADATA_SHA256', 'LEGACY_ENVIRONMENT_ID', 'EXPECTED_ENVIRONMENT_ID',
+    'APPROVED_METADATA_SHA256', 'EXPECTED_ENVIRONMENT_ID',
   ]);
   if (!/^[0-9]+$/.test(env.GITHUB_RUN_ID) || !/^[0-9]+$/.test(env.GITHUB_RUN_ATTEMPT) ||
       !/^[0-9]+-[0-9]+$/.test(env.APPROVED_PLAN_RUN)) {
@@ -200,7 +197,7 @@ export async function runApply(env = process.env, runner = spawnSync, status = a
       throw new Error('The reviewed text does not match the saved plan.');
     }
     validatePlanChanges(JSON.parse(show('-json')), env.COMPONENT);
-    await verifyNoOverlap(env, runner, log, status);
+    await verifyEnvironmentAvailability(env, runner, log, status);
     verifyGuards(env, source, 'development-terraform-apply', log, runner);
     tf(['apply', '-input=false', '-lock-timeout=5m', '-no-color', binary]);
     console.log('The reviewed saved plan was applied. Verify workload health separately.');

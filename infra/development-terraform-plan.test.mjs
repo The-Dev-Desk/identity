@@ -8,7 +8,6 @@ import { hash, latestSourceRun, prepareInputs, runPlan, selectPrivateInputs, val
 
 const subscription = '11111111-2222-3333-4444-555555555555';
 const commit = 'a'.repeat(40);
-const legacyEnvironment = `/subscriptions/${subscription}/resourceGroups/old/providers/Microsoft.App/managedEnvironments/old`;
 const replacementEnvironment = `/subscriptions/${subscription}/resourceGroups/new/providers/Microsoft.App/managedEnvironments/new`;
 const imports = [{
   address: 'azurerm_user_assigned_identity.runtime["api"]',
@@ -234,7 +233,6 @@ function fixture() {
     STATE_KEY: 'identity.tfstate',
     PLAN_ACCOUNT: 'plans',
     PLAN_CONTAINER: 'private-plans',
-    LEGACY_ENVIRONMENT_ID: legacyEnvironment,
     EXPECTED_ENVIRONMENT_ID: replacementEnvironment,
     PRIVATE_TFVARS: JSON.stringify({ example: 'private-value', external_container_apps_environment_id: replacementEnvironment }),
     PRIVATE_IMPORTS: JSON.stringify(imports),
@@ -377,7 +375,7 @@ test('exposes private Terraform inputs only to the plan or apply step', () => {
     assert.ok(steps, `${name} workflow must have steps`);
     const step = steps.split(name === 'plan' ? '      - name: Create restricted plan' : '      - name: Apply exact reviewed plan')[1];
     assert.ok(step, `${name} workflow must have its Terraform step`);
-    for (const variable of ['WORKFLOW_TOKEN', 'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID', 'STATE_ACCOUNT', 'PLAN_ACCOUNT', 'PRIVATE_TFVARS', 'PRIVATE_IMPORTS', 'IDENTITY_INPUT_PROFILE', 'IDENTITY_STAGED_TFVARS', 'IDENTITY_STAGED_IMPORTS', 'IDENTITY_MIGRATION_TFVARS', 'IDENTITY_MIGRATION_IMPORTS', 'BILLING_INPUT_PROFILE', 'BILLING_STAGED_TFVARS', 'BILLING_STAGED_IMPORTS', 'BILLING_MIGRATION_TFVARS', 'BILLING_MIGRATION_IMPORTS', 'LEGACY_ENVIRONMENT_ID', 'EXPECTED_ENVIRONMENT_ID']) {
+    for (const variable of ['WORKFLOW_TOKEN', 'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID', 'STATE_ACCOUNT', 'PLAN_ACCOUNT', 'PRIVATE_TFVARS', 'PRIVATE_IMPORTS', 'IDENTITY_INPUT_PROFILE', 'IDENTITY_STAGED_TFVARS', 'IDENTITY_STAGED_IMPORTS', 'IDENTITY_MIGRATION_TFVARS', 'IDENTITY_MIGRATION_IMPORTS', 'BILLING_INPUT_PROFILE', 'BILLING_STAGED_TFVARS', 'BILLING_STAGED_IMPORTS', 'BILLING_MIGRATION_TFVARS', 'BILLING_MIGRATION_IMPORTS', 'EXPECTED_ENVIRONMENT_ID']) {
       assert.doesNotMatch(job, new RegExp(`^      ${variable}:`, 'm'));
       assert.match(step, new RegExp(`^          ${variable}:`, 'm'));
     }
@@ -411,10 +409,10 @@ test('does not fall back to another component when private settings are missing'
 });
 
 test('queues Terraform, deployment, and migration jobs in the same concurrency group', () => {
-  for (const name of ['ci', 'migrate-development', 'terraform-development-plan', 'terraform-development-apply', 'teardown-development-environment']) {
+  for (const name of ['ci', 'migrate-development', 'terraform-development-plan', 'terraform-development-apply']) {
     const workflow = readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
     assert.match(workflow, /group: development-deployment\r?\n\s+cancel-in-progress: false\r?\n\s+queue: max/);
-    if (name.startsWith('terraform-') || name === 'teardown-development-environment') {
+    if (name.startsWith('terraform-')) {
       assert.match(workflow, /group: development-terraform\r?\n\s+cancel-in-progress: false\r?\n\s+queue: max/);
     }
   }

@@ -25,28 +25,8 @@ variable "development_capacity_mode" {
 }
 
 variable "database_name" {
-  description = "Database name; use the existing name when adopting a database."
+  description = "Identity database name."
   type        = string
-}
-
-variable "adopt_existing_development_database" {
-  description = "Import an existing development database without managing its configuration. Review ownership and the complete plan before applying."
-  type        = bool
-  default     = false
-
-  validation {
-    condition     = !var.adopt_existing_development_database || var.environment == "development"
-    error_message = "Existing database adoption is supported only in development."
-  }
-
-  validation {
-    condition = !var.adopt_existing_development_database || (
-      length(trimspace(var.database_name)) > 0 &&
-      var.database_name == trimspace(var.database_name) &&
-      !strcontains(var.database_name, "/")
-    )
-    error_message = "Database adoption requires a nonempty database name without surrounding whitespace or slashes."
-  }
 }
 
 variable "location" {
@@ -239,7 +219,7 @@ variable "unique_suffix" {
 }
 
 variable "resource_names" {
-  description = "Optional per-resource name overrides, for example when adopting existing resources."
+  description = "Optional per-resource name overrides."
   type        = map(string)
   default     = {}
 

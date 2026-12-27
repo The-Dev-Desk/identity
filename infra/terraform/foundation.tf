@@ -70,11 +70,6 @@ resource "azurerm_log_analytics_workspace" "main" {
   }
 }
 
-moved {
-  from = azurerm_log_analytics_workspace.main
-  to   = azurerm_log_analytics_workspace.main[0]
-}
-
 resource "azurerm_application_insights" "main" {
   name                         = local.names.insights
   location                     = var.location
@@ -124,11 +119,6 @@ resource "azurerm_key_vault" "main" {
   }
 }
 
-moved {
-  from = azurerm_key_vault.main
-  to   = azurerm_key_vault.main[0]
-}
-
 resource "azurerm_mssql_server" "database" {
   count                         = local.external_foundation ? 0 : 1
   name                          = local.names.database
@@ -148,11 +138,6 @@ resource "azurerm_mssql_server" "database" {
   lifecycle {
     prevent_destroy = true
   }
-}
-
-moved {
-  from = azurerm_mssql_server.database
-  to   = azurerm_mssql_server.database[0]
 }
 
 resource "azurerm_mssql_virtual_network_rule" "development" {
@@ -178,11 +163,6 @@ resource "azurerm_container_app_environment" "main" {
   }
 }
 
-moved {
-  from = azurerm_container_app_environment.main
-  to   = azurerm_container_app_environment.main[0]
-}
-
 resource "azurerm_monitor_diagnostic_setting" "environment" {
   count                          = var.external_container_apps_environment_id == null ? 1 : 0
   name                           = "container-apps-logs"
@@ -196,11 +176,6 @@ resource "azurerm_monitor_diagnostic_setting" "environment" {
   enabled_log {
     category = "ContainerAppSystemLogs"
   }
-}
-
-moved {
-  from = azurerm_monitor_diagnostic_setting.environment
-  to   = azurerm_monitor_diagnostic_setting.environment[0]
 }
 
 resource "azurerm_container_registry" "production" {

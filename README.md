@@ -42,8 +42,7 @@ Browse the [documentation site](https://docs.thedevdesk.com/) or use the guides 
 | [Development and production readiness](docs/identity/production-readiness.md) | Development limitations and production release tasks |
 | [Terraform](https://the-dev-desk.github.io/platform/azure/terraform/) | Azure configuration, state, adoption, and costs |
 | [Contributing](docs/identity/contributing.md) | Project structure and development conventions |
-| [SPA plan](web/PLAN.md) | Earlier frontend MVP scope |
-| [Portal plan](ORGANIZATION-PORTAL-PLAN.md) | Implemented account and organization portal work and remaining release checks |
+| [Identity web](web/README.md) | Frontend setup, account and organization workflows, and verification |
 
 ## Security and costs
 
