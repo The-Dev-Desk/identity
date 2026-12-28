@@ -22,6 +22,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Persistence\SchemaBaseline.sql" />
+    <Compile Include="..\..\src\Identity.Infrastructure\Persistence\Database\Migrations\IdentityDbContextModelSnapshot.cs"
+             Link="Persistence\CandidateIdentityModelSnapshot.cs" />
   </ItemGroup>
 
   <ItemGroup>

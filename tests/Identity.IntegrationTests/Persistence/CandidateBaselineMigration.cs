@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Identity.Infrastructure.Persistence.Database;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -42,11 +43,9 @@ internal sealed class CandidateBaselineMigration : Migration
         throw new NotSupportedException("The candidate baseline has no rollback implementation.");
 }
 
-internal sealed class CandidateFollowupContext(DbContextOptions<CandidateFollowupContext> options) : DbContext(options);
-
-[DbContext(typeof(CandidateFollowupContext))]
+[DbContext(typeof(IdentityDbContext))]
 [Migration(CandidateBaselineMigration.MigrationId)]
-internal sealed class CandidateFollowupBaselineMigration : Migration
+internal sealed class CandidateIdentityBaselineMigration : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder) => CandidateBaselineMigration.Apply(migrationBuilder);
 
@@ -54,7 +53,7 @@ internal sealed class CandidateFollowupBaselineMigration : Migration
         throw new NotSupportedException("The candidate baseline has no rollback implementation.");
 }
 
-[DbContext(typeof(CandidateFollowupContext))]
+[DbContext(typeof(IdentityDbContext))]
 [Migration(CandidateFollowupMigration.MigrationId)]
 internal sealed class CandidateFollowupMigration : Migration
 {

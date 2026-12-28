@@ -97,6 +97,51 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         }
     }
 
+    /// <summary>Applies the baseline to an empty database using the actual Identity model.</summary>
+    [Fact]
+    public async Task CandidateBaselineCreatesDatabaseWithIdentityModel()
+    {
+        var sourceConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityModelSource_{Guid.NewGuid():N}"
+        };
+        var candidateConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityModelBaseline_{Guid.NewGuid():N}"
+        };
+        var sourceOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(sourceConnection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(candidateConnection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateIdentityBaselineMigration).Assembly.FullName))
+            .Options;
+        await using var source = new IdentityDbContext(sourceOptions);
+        await using var candidate = new IdentityDbContext(candidateOptions);
+        try
+        {
+            await source.Database.MigrateAsync();
+            Assert.False(candidate.Database.HasPendingModelChanges());
+            await candidate.GetService<IMigrator>().MigrateAsync(CandidateBaselineMigration.MigrationId);
+
+            Assert.Equal(await ReadSchemaInventory(sourceConnection.ConnectionString),
+                await ReadSchemaInventory(candidateConnection.ConnectionString));
+            Assert.Equal([CandidateFollowupMigration.MigrationId], await candidate.Database.GetPendingMigrationsAsync());
+            var user = Guid.NewGuid();
+            await candidate.Database.ExecuteSqlInterpolatedAsync($"""
+                EXEC dbo.usp_CreateStandaloneUser @UserId={user}, @Email={"baseline@example.invalid"},
+                    @NormalizedEmail={"BASELINE@EXAMPLE.INVALID"};
+                """);
+            Assert.Equal("baseline@example.invalid",
+                await candidate.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+        }
+        finally
+        {
+            await candidate.Database.EnsureDeletedAsync();
+            await source.Database.EnsureDeletedAsync();
+        }
+    }
+
     /// <summary>Checks baseline history replacement against existing data and runtime permissions.</summary>
     [Fact]
     public async Task CandidateBaselineReplacesHistoricalMigrationHistory()
@@ -143,12 +188,13 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
             Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
             Assert.True(await db.Users.AnyAsync(x => x.Id == user));
-            var followupOptions = new DbContextOptionsBuilder<CandidateFollowupContext>()
+            var followupOptions = new DbContextOptionsBuilder<IdentityDbContext>()
                 .UseSqlServer(connection.ConnectionString,
-                    sql => sql.MigrationsAssembly(typeof(CandidateFollowupContext).Assembly.FullName))
+                    sql => sql.MigrationsAssembly(typeof(CandidateIdentityBaselineMigration).Assembly.FullName))
                 .Options;
-            await using (var followup = new CandidateFollowupContext(followupOptions))
+            await using (var followup = new IdentityDbContext(followupOptions))
             {
+                Assert.False(followup.Database.HasPendingModelChanges());
                 await followup.Database.MigrateAsync();
                 Assert.Equal([CandidateBaselineMigration.MigrationId, CandidateFollowupMigration.MigrationId],
                     await followup.Database.GetAppliedMigrationsAsync());
