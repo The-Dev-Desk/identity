@@ -14,7 +14,9 @@ internal sealed class CandidateBaselineMigration : Migration
 {
     internal const string MigrationId = "20261228000000_CandidateBaseline";
 
-    protected override void Up(MigrationBuilder migrationBuilder)
+    protected override void Up(MigrationBuilder migrationBuilder) => Apply(migrationBuilder);
+
+    internal static void Apply(MigrationBuilder migrationBuilder)
     {
         using var resource = typeof(CandidateBaselineMigration).Assembly.GetManifestResourceStream(
             "Identity.IntegrationTests.Persistence.SchemaBaseline.sql")
@@ -38,4 +40,32 @@ internal sealed class CandidateBaselineMigration : Migration
 
     protected override void Down(MigrationBuilder migrationBuilder) =>
         throw new NotSupportedException("The candidate baseline has no rollback implementation.");
+}
+
+internal sealed class CandidateFollowupContext(DbContextOptions<CandidateFollowupContext> options) : DbContext(options);
+
+[DbContext(typeof(CandidateFollowupContext))]
+[Migration(CandidateBaselineMigration.MigrationId)]
+internal sealed class CandidateFollowupBaselineMigration : Migration
+{
+    protected override void Up(MigrationBuilder migrationBuilder) => CandidateBaselineMigration.Apply(migrationBuilder);
+
+    protected override void Down(MigrationBuilder migrationBuilder) =>
+        throw new NotSupportedException("The candidate baseline has no rollback implementation.");
+}
+
+[DbContext(typeof(CandidateFollowupContext))]
+[Migration(CandidateFollowupMigration.MigrationId)]
+internal sealed class CandidateFollowupMigration : Migration
+{
+    internal const string MigrationId = "20261228000001_CandidateFollowup";
+
+    protected override void Up(MigrationBuilder migrationBuilder) =>
+        migrationBuilder.CreateTable("BaselineFollowup", table => new
+        {
+            Id = table.Column<int>(nullable: false)
+        }, constraints: table => table.PrimaryKey("PK_BaselineFollowup", x => x.Id));
+
+    protected override void Down(MigrationBuilder migrationBuilder) =>
+        migrationBuilder.DropTable("BaselineFollowup");
 }

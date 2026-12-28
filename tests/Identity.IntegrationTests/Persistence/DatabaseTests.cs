@@ -97,9 +97,9 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         }
     }
 
-    /// <summary>Checks baseline history adoption against existing data and runtime permissions.</summary>
+    /// <summary>Checks baseline history replacement against existing data and runtime permissions.</summary>
     [Fact]
-    public async Task CandidateBaselineHistoryCanCoexistWithHistoricalMigrations()
+    public async Task CandidateBaselineReplacesHistoricalMigrationHistory()
     {
         var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
         {
@@ -131,15 +131,32 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             await AdoptCandidateBaselineForTest(db, candidate);
             await ApplyCandidateScriptTwice(candidate, connection.ConnectionString);
             await candidate.Database.MigrateAsync();
-            await db.Database.MigrateAsync();
 
             Assert.Empty(await candidate.Database.GetPendingMigrationsAsync());
-            Assert.Empty(await db.Database.GetPendingMigrationsAsync());
-            Assert.Equal(historyBefore.Append(CandidateBaselineMigration.MigrationId).Order(StringComparer.Ordinal),
-                (await db.Database.GetAppliedMigrationsAsync()).Order(StringComparer.Ordinal));
+            Assert.Equal(41, historyBefore.Length);
+            Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
             Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
             Assert.Equal("adoption@example.invalid",
                 await db.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+            var oldMigratorError = await Assert.ThrowsAsync<SqlException>(() => db.Database.MigrateAsync());
+            Assert.Equal(2714, oldMigratorError.Number);
+            Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.True(await db.Users.AnyAsync(x => x.Id == user));
+            var followupOptions = new DbContextOptionsBuilder<CandidateFollowupContext>()
+                .UseSqlServer(connection.ConnectionString,
+                    sql => sql.MigrationsAssembly(typeof(CandidateFollowupContext).Assembly.FullName))
+                .Options;
+            await using (var followup = new CandidateFollowupContext(followupOptions))
+            {
+                await followup.Database.MigrateAsync();
+                Assert.Equal([CandidateBaselineMigration.MigrationId, CandidateFollowupMigration.MigrationId],
+                    await followup.Database.GetAppliedMigrationsAsync());
+                Assert.True(await db.Users.AnyAsync(x => x.Id == user));
+                await followup.GetService<IMigrator>().MigrateAsync(CandidateBaselineMigration.MigrationId);
+                Assert.Equal([CandidateBaselineMigration.MigrationId], await followup.Database.GetAppliedMigrationsAsync());
+            }
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
             var health = await new AuditHealthMonitorStore(db).ReadAsync(CancellationToken.None);
             Assert.True(health.AppendOnlyTriggerActive);
             Assert.True(health.AppendOnlyFunctionIntact);
@@ -147,6 +164,44 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         finally
         {
             await candidate.Database.CloseConnectionAsync();
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rolls back deleted history if inserting the replacement baseline marker fails.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionRollsBackOnInsertFailure()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineAtomicity_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE dbo.__EFMigrationsHistory ADD CONSTRAINT CK_RejectCandidateBaseline
+                    CHECK (MigrationId <> N'20261228000000_CandidateBaseline');
+                """);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<SqlException>(() => AdoptCandidateBaselineForTest(db, candidate));
+
+            Assert.Equal(547, error.Number);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(41, historyBefore.Length);
+        }
+        finally
+        {
             await db.Database.EnsureDeletedAsync();
         }
     }
@@ -295,10 +350,13 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             var applied = await db.Database.SqlQueryRaw<string>("""
                 SELECT MigrationId AS [Value] FROM dbo.__EFMigrationsHistory WITH (UPDLOCK, HOLDLOCK)
                 """).ToArrayAsync(cancellationToken);
-            if (!expected.SetEquals(applied.Where(id => id != CandidateBaselineMigration.MigrationId)))
+            var alreadyAdopted = applied.Length == 1 &&
+                applied[0] == CandidateBaselineMigration.MigrationId;
+            if (!alreadyAdopted && !expected.SetEquals(applied))
                 throw new InvalidOperationException("The historical migration history does not match the candidate baseline.");
-            if (!applied.Contains(CandidateBaselineMigration.MigrationId, StringComparer.Ordinal))
+            if (!alreadyAdopted)
             {
+                await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.__EFMigrationsHistory", cancellationToken);
                 var script = candidate.GetService<IHistoryRepository>().GetInsertScript(
                     new HistoryRow(CandidateBaselineMigration.MigrationId, ProductInfo.GetVersion()));
                 await db.Database.ExecuteSqlRawAsync(script, cancellationToken);
