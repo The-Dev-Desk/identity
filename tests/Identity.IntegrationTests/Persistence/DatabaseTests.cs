@@ -151,6 +151,55 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         }
     }
 
+    /// <summary>Rejects an unadopted existing database without retaining partial baseline changes.</summary>
+    /// <param name="idempotent">Whether to use the generated idempotent script.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CandidateBaselineRejectsUnadoptedDatabaseWithoutChanges(bool idempotent)
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineUnadopted_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            await db.Database.MigrateAsync();
+            var user = Guid.NewGuid();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                EXEC dbo.usp_CreateStandaloneUser @UserId={user}, @Email={"unadopted@example.invalid"},
+                    @NormalizedEmail={"UNADOPTED@EXAMPLE.INVALID"};
+                DROP ROLE AccountDeletionRecoveryRuntime;
+                """);
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<SqlException>(() => idempotent
+                ? ApplyCandidateScriptTwice(candidate, connection.ConnectionString)
+                : candidate.Database.MigrateAsync());
+
+            Assert.Equal(15023, error.Number);
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.DoesNotContain(CandidateBaselineMigration.MigrationId, historyBefore);
+            Assert.Equal("unadopted@example.invalid",
+                await db.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
     /// <summary>Rejects incomplete or unexpected history without inserting a baseline marker.</summary>
     /// <param name="unexpected">Whether to add an unknown migration rather than leave history incomplete.</param>
     [Theory]
