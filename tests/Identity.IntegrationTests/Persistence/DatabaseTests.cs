@@ -1,4 +1,6 @@
 using System.Data;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Identity.Application.Identity;
 using Identity.Domain;
@@ -11,6 +13,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
 using Xunit;
 
 namespace Identity.IntegrationTests.Persistence;
@@ -161,6 +164,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         await using var candidate = new CandidateBaselineContext(candidateOptions);
         try
         {
+            var expectedInventory = await CreateCandidateSchemaInventory();
             await db.Database.MigrateAsync();
             var user = Guid.NewGuid();
             await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -169,11 +173,18 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
                 CREATE USER baseline_adoption_test WITHOUT LOGIN;
                 ALTER ROLE ApiRuntime ADD MEMBER baseline_adoption_test;
                 """);
+            await db.Database.ExecuteSqlRawAsync(
+                "EXEC dbo.usp_SetAuditRetentionPolicy @Unit=N'days', @Amount=500, @Reason=N'Baseline adoption test';");
             var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
             var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
 
-            await AdoptCandidateBaselineForTest(db, candidate);
-            await AdoptCandidateBaselineForTest(db, candidate);
+            string[] approvedPermissions =
+            [
+                "membership|ApiRuntime|baseline_adoption_test",
+                "permission|DATABASE|||baseline_adoption_test|dbo|CONNECT|GRANT"
+            ];
+            await AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions);
+            await AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions);
             await ApplyCandidateScriptTwice(candidate, connection.ConnectionString);
             await candidate.Database.MigrateAsync();
 
@@ -183,6 +194,8 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
             Assert.Equal("adoption@example.invalid",
                 await db.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+            Assert.Equal(500, await db.Database.SqlQueryRaw<int>(
+                "SELECT Amount AS [Value] FROM dbo.AuditRetentionPolicy WHERE Id = 1").SingleAsync());
             var oldMigratorError = await Assert.ThrowsAsync<SqlException>(() => db.Database.MigrateAsync());
             Assert.Equal(2714, oldMigratorError.Number);
             Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
@@ -233,6 +246,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         await using var candidate = new CandidateBaselineContext(candidateOptions);
         try
         {
+            var expectedInventory = await CreateCandidateSchemaInventory();
             await db.Database.MigrateAsync();
             await db.Database.ExecuteSqlRawAsync("""
                 ALTER TABLE dbo.__EFMigrationsHistory ADD CONSTRAINT CK_RejectCandidateBaseline
@@ -240,7 +254,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
                 """);
             var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
 
-            var error = await Assert.ThrowsAsync<SqlException>(() => AdoptCandidateBaselineForTest(db, candidate));
+            var error = await Assert.ThrowsAsync<SqlException>(() => AdoptCandidateBaselineForTest(db, candidate, expectedInventory, []));
 
             Assert.Equal(547, error.Number);
             Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
@@ -331,7 +345,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
                     """);
             var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
 
-            await Assert.ThrowsAsync<InvalidOperationException>(() => AdoptCandidateBaselineForTest(db, candidate));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => AdoptCandidateBaselineForTest(db, candidate, [], []));
 
             Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
             Assert.DoesNotContain(CandidateBaselineMigration.MigrationId, historyBefore);
@@ -339,6 +353,174 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         finally
         {
             await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects schema or permission drift before replacing migration history.</summary>
+    /// <param name="drift">The kind of unreviewed drift to introduce.</param>
+    [Theory]
+    [InlineData("column")]
+    [InlineData("trigger")]
+    [InlineData("audit-definition")]
+    [InlineData("procedure")]
+    [InlineData("grant")]
+    [InlineData("revoked-grant")]
+    [InlineData("missing-policy")]
+    [InlineData("missing-recovery")]
+    public async Task CandidateBaselineAdoptionRejectsSchemaDrift(string drift)
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineDrift_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            string[] approvedPermissions = [];
+            switch (drift)
+            {
+                case "column":
+                    await db.Database.ExecuteSqlRawAsync("ALTER TABLE dbo.Users ADD BaselineUnexpected bit NULL;");
+                    break;
+                case "trigger":
+                    await db.Database.ExecuteSqlRawAsync("DISABLE TRIGGER dbo.TR_AuditRecords_AppendOnly ON dbo.AuditRecords;");
+                    break;
+                case "audit-definition":
+                    await db.Database.ExecuteSqlRawAsync("""
+                        ALTER TRIGGER dbo.TR_AuditRecords_AppendOnly ON dbo.AuditRecords INSTEAD OF UPDATE, DELETE AS
+                        BEGIN SET NOCOUNT ON; THROW 51009, 'Audit records are append-only.', 1; END
+                        """);
+                    break;
+                case "procedure":
+                    await db.Database.ExecuteSqlRawAsync("ALTER PROCEDURE dbo.usp_GetAuditHealth AS SELECT 1 AS Unexpected;");
+                    break;
+                case "grant":
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE USER baseline_unexpected_test WITHOUT LOGIN;
+                        GRANT SELECT ON dbo.Users TO baseline_unexpected_test;
+                        """);
+                    approvedPermissions = ["permission|DATABASE|||baseline_unexpected_test|dbo|CONNECT|GRANT"];
+                    break;
+                case "missing-policy":
+                    await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.AuditRetentionPolicy;");
+                    break;
+                case "missing-recovery":
+                    await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.DeletionRecoveryState;");
+                    break;
+                case "revoked-grant":
+                    await db.Database.ExecuteSqlRawAsync("REVOKE EXECUTE ON dbo.usp_CreateStandaloneUser FROM ApiRuntime;");
+                    break;
+                default:
+                    throw new InvalidOperationException("Unknown test drift.");
+            }
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions));
+
+            Assert.Contains("differs from the reviewed baseline", error.Message);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Normalizes only SQL code and comment newlines, preserving quoted contents.</summary>
+    [Fact]
+    public void CandidateBaselineNormalizesOnlyUnquotedSqlNewlines()
+    {
+        const string input = "SELECT N'a''\r\nb', [x]]\r\ny], \"q\"\"\r\nr\";\r\n-- '\r\n/* [ /* nested */\r\n */\r\nSELECT 1;";
+        const string expected = "SELECT N'a''\r\nb', [x]]\r\ny], \"q\"\"\r\nr\";\n-- '\n/* [ /* nested */\n */\nSELECT 1;";
+
+        Assert.Equal(expected, NormalizeSqlCodeNewlines(input));
+        Assert.Equal(input, NormalizeSqlCodeNewlines(expected, useCrLf: true));
+        Assert.NotEqual(expected, NormalizeSqlCodeNewlines(input.Replace("a''\r\nb", "a''\nb", StringComparison.Ordinal)));
+        Assert.NotEqual(expected, NormalizeSqlCodeNewlines(input.Replace("x]]\r\ny", "x]]\ny", StringComparison.Ordinal)));
+        Assert.NotEqual(expected, NormalizeSqlCodeNewlines(input.Replace("q\"\"\r\nr", "q\"\"\nr", StringComparison.Ordinal)));
+    }
+
+    /// <summary>Rejects SQL fragments that cannot be safely normalized.</summary>
+    /// <param name="sql">A SQL fragment with an unsafe token or newline.</param>
+    [Theory]
+    [InlineData("SELECT 'unterminated")]
+    [InlineData("SELECT [unterminated")]
+    [InlineData("SELECT \"unterminated")]
+    [InlineData("/* outer /* nested */")]
+    [InlineData("-- comment\rSELECT N'x\r\ny'")]
+    public void CandidateBaselineRejectsUnsafeSqlNormalization(string sql) =>
+        Assert.Throws<InvalidOperationException>(() => NormalizeSqlCodeNewlines(sql));
+
+    /// <summary>Compares equivalent SQL Server module definitions across line-ending conventions.</summary>
+    [Fact]
+    public async Task CandidateBaselineRecognizesEquivalentModuleLineEndings()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineNewlines_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var candidate = new CandidateBaselineContext(options);
+        try
+        {
+            await candidate.Database.MigrateAsync();
+            const string prefix = "module|dbo.usp_CreateStandaloneUser|";
+            var exactBefore = (await ReadSchemaInventory(connection.ConnectionString))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+            var normalizedBefore = (await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+
+            await using (var sql = new SqlConnection(connection.ConnectionString))
+            {
+                await sql.OpenAsync();
+                await using var command = sql.CreateCommand();
+                command.CommandText = "SELECT OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_CreateStandaloneUser'))";
+                var definition = Assert.IsType<string>(await command.ExecuteScalarAsync());
+                var lfDefinition = NormalizeSqlCodeNewlines(definition);
+                var alternate = definition == lfDefinition
+                    ? NormalizeSqlCodeNewlines(definition, useCrLf: true)
+                    : lfDefinition;
+                Assert.NotEqual(definition, alternate);
+                command.CommandText = "DROP PROCEDURE dbo.usp_CreateStandaloneUser";
+                await command.ExecuteNonQueryAsync();
+                command.CommandText = alternate;
+                await command.ExecuteNonQueryAsync();
+                command.CommandText = "GRANT EXECUTE ON dbo.usp_CreateStandaloneUser TO ApiRuntime";
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var exactAfter = (await ReadSchemaInventory(connection.ConnectionString))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+            var normalizedAfter = (await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+            Assert.NotEqual(exactBefore, exactAfter);
+            Assert.Equal(normalizedBefore, normalizedAfter);
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            var identityOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+                .UseSqlServer(connection.ConnectionString)
+                .Options;
+            await using var identity = new IdentityDbContext(identityOptions);
+            await AdoptCandidateBaselineForTest(identity, candidate, expectedInventory, []);
+        }
+        finally
+        {
+            await candidate.Database.EnsureDeletedAsync();
         }
     }
 
@@ -362,19 +544,20 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         await using var candidate = new CandidateBaselineContext(candidateOptions);
         try
         {
+            var expectedInventory = await CreateCandidateSchemaInventory();
             await db.Database.MigrateAsync();
             await holder.Database.OpenConnectionAsync();
             await using (await holder.GetService<IHistoryRepository>().AcquireDatabaseLockAsync())
             {
                 using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 var error = await Record.ExceptionAsync(() =>
-                    AdoptCandidateBaselineForTest(db, candidate, cancellation.Token));
+                    AdoptCandidateBaselineForTest(db, candidate, expectedInventory, [], cancellation.Token));
                 Assert.True(cancellation.IsCancellationRequested);
                 Assert.True(error is OperationCanceledException or SqlException, $"Unexpected error: {error}");
                 Assert.DoesNotContain(CandidateBaselineMigration.MigrationId, await db.Database.GetAppliedMigrationsAsync());
             }
             await holder.Database.CloseConnectionAsync();
-            await AdoptCandidateBaselineForTest(db, candidate);
+            await AdoptCandidateBaselineForTest(db, candidate, expectedInventory, []);
             Assert.Contains(CandidateBaselineMigration.MigrationId, await db.Database.GetAppliedMigrationsAsync());
         }
         finally
@@ -385,7 +568,8 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
     }
 
     private static async Task AdoptCandidateBaselineForTest(
-        IdentityDbContext db, CandidateBaselineContext candidate, CancellationToken cancellationToken = default)
+        IdentityDbContext db, CandidateBaselineContext candidate, string[] expectedInventory,
+        string[] approvedExtraPermissions, CancellationToken cancellationToken = default)
     {
         var expected = db.Database.GetMigrations().ToHashSet(StringComparer.Ordinal);
         await db.Database.OpenConnectionAsync(cancellationToken);
@@ -400,6 +584,18 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
                 applied[0] == CandidateBaselineMigration.MigrationId;
             if (!alreadyAdopted && !expected.SetEquals(applied))
                 throw new InvalidOperationException("The historical migration history does not match the candidate baseline.");
+            var connection = (SqlConnection)db.Database.GetDbConnection();
+            var sqlTransaction = (SqlTransaction)transaction.GetDbTransaction();
+            var actualInventory = await ReadSchemaInventory(connection, sqlTransaction, normalizeModules: true);
+            static IEnumerable<string> ImmutableInventory(IEnumerable<string> inventory) =>
+                inventory.Where(entry => !entry.StartsWith("seed|AuditRetentionPolicy|", StringComparison.Ordinal)
+                    && !entry.StartsWith("seed|DeletionRecoveryState|", StringComparison.Ordinal));
+            var approvedInventory = ImmutableInventory(expectedInventory).Concat(approvedExtraPermissions).ToHashSet(StringComparer.Ordinal);
+            var actual = ImmutableInventory(actualInventory).ToHashSet(StringComparer.Ordinal);
+            if (!approvedInventory.SetEquals(actual))
+                throw new InvalidOperationException(
+                    $"The database differs from the reviewed baseline. Missing: {string.Join("; ", approvedInventory.Except(actual).Take(10))}. " +
+                    $"Unexpected: {string.Join("; ", actual.Except(approvedInventory).Take(10))}.");
             if (!alreadyAdopted)
             {
                 await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.__EFMigrationsHistory", cancellationToken);
@@ -412,6 +608,28 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         finally
         {
             await db.Database.CloseConnectionAsync();
+        }
+    }
+
+    private async Task<string[]> CreateCandidateSchemaInventory()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineReference_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var candidate = new CandidateBaselineContext(options);
+        try
+        {
+            await candidate.Database.MigrateAsync();
+            return await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true);
+        }
+        finally
+        {
+            await candidate.Database.EnsureDeletedAsync();
         }
     }
 
@@ -432,7 +650,15 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         }
     }
 
-    private static async Task<string[]> ReadSchemaInventory(string connectionString)
+    private static async Task<string[]> ReadSchemaInventory(string connectionString, bool normalizeModules = false)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        return await ReadSchemaInventory(connection, null, normalizeModules);
+    }
+
+    private static async Task<string[]> ReadSchemaInventory(
+        SqlConnection connection, SqlTransaction? transaction, bool normalizeModules = false)
     {
         const string query = """
             SELECT N'object|' + SCHEMA_NAME(schema_id) COLLATE DATABASE_DEFAULT + N'.' + name COLLATE DATABASE_DEFAULT + N'|' + type COLLATE DATABASE_DEFAULT
@@ -462,7 +688,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             FROM sys.schemas
             UNION ALL
             SELECT N'module|' + OBJECT_SCHEMA_NAME(m.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(m.object_id) COLLATE DATABASE_DEFAULT
-              + N'|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', m.definition), 2)
+              + N'|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', m.definition), 2), N'<null>')
               + N'|' + CONVERT(nvarchar(1), m.uses_ansi_nulls) + N'|' + CONVERT(nvarchar(1), m.uses_quoted_identifier)
               + N'|' + COALESCE(CONVERT(nvarchar(12), m.execute_as_principal_id), N'')
             FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id
@@ -531,24 +757,149 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             FROM sys.table_types t JOIN sys.columns c ON c.object_id = t.type_table_object_id
             WHERE t.is_user_defined = 1
             UNION ALL
-            SELECT N'seed|Permissions|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.Permissions ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2)
+            SELECT N'seed|Permissions|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.Permissions ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
             UNION ALL
-            SELECT N'seed|Roles|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.Roles ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2)
+            SELECT N'seed|Roles|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.Roles ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
             UNION ALL
-            SELECT N'seed|RolePermissions|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.RolePermissions ORDER BY RoleId, PermissionId FOR JSON PATH, INCLUDE_NULL_VALUES)), 2)
+            SELECT N'seed|RolePermissions|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.RolePermissions ORDER BY RoleId, PermissionId FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
             UNION ALL
-            SELECT N'seed|AuditRetentionPolicy|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.AuditRetentionPolicy ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2)
+            SELECT N'seed-invariant|AuditRetentionPolicy|' + CONVERT(nvarchar(20), COUNT_BIG(*)) FROM dbo.AuditRetentionPolicy WHERE Id = 1
             UNION ALL
-            SELECT N'seed|DeletionRecoveryState|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.DeletionRecoveryState ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2);
+            SELECT N'seed-invariant|DeletionRecoveryState|' + CONVERT(nvarchar(20), COUNT_BIG(*)) FROM dbo.DeletionRecoveryState WHERE Id = 1
+            UNION ALL
+            SELECT N'seed|AuditRetentionPolicy|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.AuditRetentionPolicy ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
+            UNION ALL
+            SELECT N'seed|DeletionRecoveryState|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.DeletionRecoveryState ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>');
             """;
-        await using var connection = new SqlConnection(connectionString);
-        await connection.OpenAsync();
-        await using var command = new SqlCommand(query, connection) { CommandTimeout = 120 };
-        await using var reader = await command.ExecuteReaderAsync();
+        await using var command = new SqlCommand(query, connection, transaction) { CommandTimeout = 120 };
         var entries = new List<string>();
-        while (await reader.ReadAsync())
-            entries.Add(reader.GetString(0));
+        await using (var reader = await command.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                entries.Add(reader.GetString(0));
+        }
+        if (normalizeModules)
+        {
+            entries.RemoveAll(entry => entry.StartsWith("module|", StringComparison.Ordinal)
+                && !entry.StartsWith("module|dbo.TR_AuditRecords_AppendOnly|", StringComparison.Ordinal));
+            await using var modules = new SqlCommand("""
+                SELECT OBJECT_SCHEMA_NAME(m.object_id), OBJECT_NAME(m.object_id), m.definition,
+                    m.uses_ansi_nulls, m.uses_quoted_identifier, m.execute_as_principal_id
+                FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id
+                WHERE o.is_ms_shipped = 0 AND o.type IN ('P', 'FN', 'IF', 'TF', 'TR', 'V')
+                  AND NOT (OBJECT_SCHEMA_NAME(m.object_id) = N'dbo' AND OBJECT_NAME(m.object_id) = N'TR_AuditRecords_AppendOnly');
+                """, connection, transaction) { CommandTimeout = 120 };
+            var encoding = new UnicodeEncoding(false, false, true);
+            await using var reader = await modules.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var definitionHash = reader.IsDBNull(2) ? "<null>" :
+                    Convert.ToHexString(SHA256.HashData(encoding.GetBytes(NormalizeSqlCodeNewlines(reader.GetString(2)))));
+                var executeAs = reader.IsDBNull(5) ? "" : reader.GetInt32(5).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                entries.Add($"module|{reader.GetString(0)}.{reader.GetString(1)}|{definitionHash}|{(reader.GetBoolean(3) ? 1 : 0)}|{(reader.GetBoolean(4) ? 1 : 0)}|{executeAs}");
+            }
+        }
         return entries.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static string NormalizeSqlCodeNewlines(string text, bool useCrLf = false)
+    {
+        var result = new StringBuilder(text.Length);
+        var state = SqlTokenState.Code;
+        var blockDepth = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var current = text[i];
+            var next = i + 1 < text.Length ? text[i + 1] : '\0';
+            if (current == '\r' && state is (SqlTokenState.Code or SqlTokenState.LineComment or SqlTokenState.BlockComment))
+            {
+                if (next != '\n')
+                    throw new InvalidOperationException("The SQL module contains an unsupported bare carriage return.");
+                continue;
+            }
+            if (current == '\n' && useCrLf &&
+                state is (SqlTokenState.Code or SqlTokenState.LineComment or SqlTokenState.BlockComment))
+                result.Append('\r');
+            result.Append(current);
+            switch (state)
+            {
+                case SqlTokenState.LineComment:
+                    if (current == '\n')
+                        state = SqlTokenState.Code;
+                    break;
+                case SqlTokenState.BlockComment:
+                    if (current == '/' && next == '*')
+                    {
+                        result.Append(next);
+                        i++;
+                        blockDepth++;
+                    }
+                    else if (current == '*' && next == '/')
+                    {
+                        result.Append(next);
+                        i++;
+                        if (--blockDepth == 0)
+                            state = SqlTokenState.Code;
+                    }
+                    break;
+                case SqlTokenState.String:
+                case SqlTokenState.QuotedIdentifier:
+                case SqlTokenState.BracketedIdentifier:
+                    var terminator = state switch
+                    {
+                        SqlTokenState.String => '\'',
+                        SqlTokenState.QuotedIdentifier => '"',
+                        _ => ']'
+                    };
+                    if (current == terminator)
+                    {
+                        if (next == terminator)
+                        {
+                            result.Append(next);
+                            i++;
+                        }
+                        else
+                        {
+                            state = SqlTokenState.Code;
+                        }
+                    }
+                    break;
+                case SqlTokenState.Code:
+                    if (current == '\'')
+                        state = SqlTokenState.String;
+                    else if (current == '"')
+                        state = SqlTokenState.QuotedIdentifier;
+                    else if (current == '[')
+                        state = SqlTokenState.BracketedIdentifier;
+                    else if (current == '-' && next == '-')
+                    {
+                        result.Append(next);
+                        i++;
+                        state = SqlTokenState.LineComment;
+                    }
+                    else if (current == '/' && next == '*')
+                    {
+                        result.Append(next);
+                        i++;
+                        blockDepth = 1;
+                        state = SqlTokenState.BlockComment;
+                    }
+                    break;
+            }
+        }
+        if (state is not (SqlTokenState.Code or SqlTokenState.LineComment))
+            throw new InvalidOperationException("The SQL module contains an unterminated token.");
+        return result.ToString();
+    }
+
+    private enum SqlTokenState
+    {
+        Code,
+        String,
+        QuotedIdentifier,
+        BracketedIdentifier,
+        LineComment,
+        BlockComment
     }
 
     /// <summary>Initializes existing active accounts from email without restoring deleted profile data.</summary>
