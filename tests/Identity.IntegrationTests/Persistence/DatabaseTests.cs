@@ -217,6 +217,11 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
                 Assert.Equal([CandidateBaselineMigration.MigrationId], await followup.Database.GetAppliedMigrationsAsync());
             }
             Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            await Assert.ThrowsAsync<NotSupportedException>(() =>
+                candidate.GetService<IMigrator>().MigrateAsync("0"));
+            Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.True(await db.Users.AnyAsync(x => x.Id == user));
             var health = await new AuditHealthMonitorStore(db).ReadAsync(CancellationToken.None);
             Assert.True(health.AppendOnlyTriggerActive);
             Assert.True(health.AppendOnlyFunctionIntact);
@@ -509,6 +514,54 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         }
     }
 
+    /// <summary>Rejects a grant on another schema even when an equivalent grant was approved.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionRejectsGrantOnDifferentSchema()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineSchemaGrant_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                EXEC(N'CREATE SCHEMA baseline_schema_a AUTHORIZATION dbo;');
+                EXEC(N'CREATE SCHEMA baseline_schema_b AUTHORIZATION dbo;');
+                GRANT SELECT ON SCHEMA::baseline_schema_a TO public;
+                """);
+            var approvedPermissions = (await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true))
+                .Except(expectedInventory, StringComparer.Ordinal).ToArray();
+            Assert.Equal(3, approvedPermissions.Length);
+            Assert.Contains("permission|SCHEMA|baseline_schema_a||public|dbo|SELECT|GRANT", approvedPermissions);
+            await db.Database.ExecuteSqlRawAsync("GRANT SELECT ON SCHEMA::baseline_schema_b TO public;");
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions));
+
+            Assert.Contains("differs from the reviewed baseline", error.Message);
+            Assert.Contains("permission|SCHEMA|baseline_schema_b||public|dbo|SELECT|GRANT", error.Message);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
     /// <summary>Normalizes only SQL code and comment newlines, preserving quoted contents.</summary>
     [Fact]
     public void CandidateBaselineNormalizesOnlyUnquotedSqlNewlines()
@@ -780,8 +833,16 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             SELECT N'membership|' + USER_NAME(role_principal_id) COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(member_principal_id) COLLATE DATABASE_DEFAULT
             FROM sys.database_role_members
             UNION ALL
-            SELECT N'permission|' + p.class_desc COLLATE DATABASE_DEFAULT + N'|' + COALESCE(OBJECT_SCHEMA_NAME(p.major_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(p.major_id) COLLATE DATABASE_DEFAULT, N'')
-              + N'|' + COALESCE(COL_NAME(p.major_id, p.minor_id) COLLATE DATABASE_DEFAULT, N'')
+            SELECT N'permission|' + p.class_desc COLLATE DATABASE_DEFAULT + N'|'
+              + CASE p.class
+                  WHEN 0 THEN N''
+                  WHEN 1 THEN COALESCE(OBJECT_SCHEMA_NAME(p.major_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(p.major_id) COLLATE DATABASE_DEFAULT, N'#' + CONVERT(nvarchar(12), p.major_id))
+                  WHEN 3 THEN COALESCE(SCHEMA_NAME(p.major_id) COLLATE DATABASE_DEFAULT, N'#' + CONVERT(nvarchar(12), p.major_id))
+                  ELSE N'#' + CONVERT(nvarchar(12), p.major_id)
+                END
+              + N'|' + CASE WHEN p.minor_id = 0 THEN N''
+                  WHEN p.class = 1 THEN COALESCE(COL_NAME(p.major_id, p.minor_id) COLLATE DATABASE_DEFAULT, N'#' + CONVERT(nvarchar(12), p.minor_id))
+                  ELSE N'#' + CONVERT(nvarchar(12), p.minor_id) END
               + N'|' + USER_NAME(p.grantee_principal_id) COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(p.grantor_principal_id) COLLATE DATABASE_DEFAULT
               + N'|' + p.permission_name COLLATE DATABASE_DEFAULT + N'|' + p.state_desc COLLATE DATABASE_DEFAULT
             FROM sys.database_permissions p
