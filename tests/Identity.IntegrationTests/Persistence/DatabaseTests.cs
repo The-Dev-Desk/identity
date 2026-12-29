@@ -180,6 +180,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
 
             string[] approvedPermissions =
             [
+                Assert.Single(inventoryBefore, entry => entry.StartsWith("principal|baseline_adoption_test|", StringComparison.Ordinal)),
                 "membership|ApiRuntime|baseline_adoption_test",
                 "permission|DATABASE|||baseline_adoption_test|dbo|CONNECT|GRANT"
             ];
@@ -364,6 +365,8 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
     [InlineData("audit-definition")]
     [InlineData("procedure")]
     [InlineData("grant")]
+    [InlineData("public-grant")]
+    [InlineData("guest-grant")]
     [InlineData("revoked-grant")]
     [InlineData("missing-policy")]
     [InlineData("missing-recovery")]
@@ -409,7 +412,18 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
                         CREATE USER baseline_unexpected_test WITHOUT LOGIN;
                         GRANT SELECT ON dbo.Users TO baseline_unexpected_test;
                         """);
-                    approvedPermissions = ["permission|DATABASE|||baseline_unexpected_test|dbo|CONNECT|GRANT"];
+                    var grantInventory = await ReadSchemaInventory(connection.ConnectionString);
+                    approvedPermissions =
+                    [
+                        Assert.Single(grantInventory, entry => entry.StartsWith("principal|baseline_unexpected_test|", StringComparison.Ordinal)),
+                        "permission|DATABASE|||baseline_unexpected_test|dbo|CONNECT|GRANT"
+                    ];
+                    break;
+                case "public-grant":
+                    await db.Database.ExecuteSqlRawAsync("GRANT SELECT ON dbo.Users TO public;");
+                    break;
+                case "guest-grant":
+                    await db.Database.ExecuteSqlRawAsync("GRANT SELECT ON dbo.Users TO guest;");
                     break;
                 case "missing-policy":
                     await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.AuditRetentionPolicy;");
@@ -432,6 +446,62 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             Assert.Contains("differs from the reviewed baseline", error.Message);
             Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
             Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects replacement of an approved user by a different principal with the same name.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionRejectsReplacedPrincipal()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselinePrincipal_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE USER baseline_principal_test WITHOUT LOGIN;
+                ALTER ROLE ApiRuntime ADD MEMBER baseline_principal_test;
+                """);
+            var before = await ReadSchemaInventory(connection.ConnectionString);
+            var principal = Assert.Single(before, x => x.StartsWith("principal|baseline_principal_test|", StringComparison.Ordinal));
+            string[] approvedPermissions =
+            [
+                principal,
+                "membership|ApiRuntime|baseline_principal_test",
+                "permission|DATABASE|||baseline_principal_test|dbo|CONNECT|GRANT"
+            ];
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER ROLE ApiRuntime DROP MEMBER baseline_principal_test;
+                DROP USER baseline_principal_test;
+                CREATE USER baseline_principal_test WITHOUT LOGIN;
+                ALTER ROLE ApiRuntime ADD MEMBER baseline_principal_test;
+                """);
+            var replaced = await ReadSchemaInventory(connection.ConnectionString);
+            Assert.DoesNotContain(principal, replaced);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions));
+
+            Assert.Contains("differs from the reviewed baseline", error.Message);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(replaced, await ReadSchemaInventory(connection.ConnectionString));
         }
         finally
         {
@@ -701,6 +771,12 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
             SELECT N'role|' + name COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(owning_principal_id) COLLATE DATABASE_DEFAULT
             FROM sys.database_principals WHERE type = 'R' AND is_fixed_role = 0 AND name <> N'public'
             UNION ALL
+            SELECT N'principal|' + name COLLATE DATABASE_DEFAULT + N'|' + type COLLATE DATABASE_DEFAULT
+              + N'|' + authentication_type_desc COLLATE DATABASE_DEFAULT
+              + N'|' + COALESCE(CONVERT(nvarchar(170), sid, 2), N'')
+              + N'|' + COALESCE(default_schema_name COLLATE DATABASE_DEFAULT, N'')
+            FROM sys.database_principals WHERE principal_id > 4 AND type IN ('S', 'U', 'G', 'E', 'X', 'C', 'K')
+            UNION ALL
             SELECT N'membership|' + USER_NAME(role_principal_id) COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(member_principal_id) COLLATE DATABASE_DEFAULT
             FROM sys.database_role_members
             UNION ALL
@@ -708,7 +784,7 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
               + N'|' + COALESCE(COL_NAME(p.major_id, p.minor_id) COLLATE DATABASE_DEFAULT, N'')
               + N'|' + USER_NAME(p.grantee_principal_id) COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(p.grantor_principal_id) COLLATE DATABASE_DEFAULT
               + N'|' + p.permission_name COLLATE DATABASE_DEFAULT + N'|' + p.state_desc COLLATE DATABASE_DEFAULT
-            FROM sys.database_permissions p WHERE USER_NAME(p.grantee_principal_id) NOT IN (N'public', N'guest')
+            FROM sys.database_permissions p
             UNION ALL
             SELECT N'index|' + OBJECT_SCHEMA_NAME(i.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(i.object_id) COLLATE DATABASE_DEFAULT
               + N'.' + i.name COLLATE DATABASE_DEFAULT + N'|' + i.type_desc COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(1), i.is_unique)
