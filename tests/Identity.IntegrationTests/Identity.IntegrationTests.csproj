@@ -21,6 +21,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Persistence\SchemaBaseline.sql" />
+    <Compile Include="..\..\src\Identity.Infrastructure\Persistence\Database\Migrations\IdentityDbContextModelSnapshot.cs"
+             Link="Persistence\CandidateIdentityModelSnapshot.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Identity.Infrastructure\Identity.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Identity.Api\Identity.Api.csproj" />
     <ProjectReference Include="..\..\src\Identity.Worker\Identity.Worker.csproj" Aliases="worker" />

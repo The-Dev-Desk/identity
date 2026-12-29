@@ -1,3 +1,6 @@
+using System.Data;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using Identity.Application.Identity;
 using Identity.Domain;
@@ -5,10 +8,12 @@ using Identity.Infrastructure.Persistence.Configurations;
 using Identity.Infrastructure.Persistence.Database;
 using Identity.Infrastructure.Persistence.Entities;
 using Identity.Infrastructure.Persistence.Onboarding;
+using Identity.Infrastructure.Persistence.Operations;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
 using Xunit;
 
 namespace Identity.IntegrationTests.Persistence;
@@ -25,6 +30,1014 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         "RolePermissions", "Roles", "SharedRateLimitBuckets", "SsoConnections", "UserImageSlots", "Users", "__EFMigrationsHistory"
     ];
     private static readonly int[] DuplicateKeyErrorNumbers = [2601, 2627];
+
+    /// <summary>Checks the proposed baseline against the current clean migration chain.</summary>
+    /// <param name="caseSensitive">Whether the databases use case-sensitive identifiers.</param>
+    /// <param name="idempotent">Whether to apply an idempotent migration script twice.</param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task SchemaBaselineMatchesCurrentMigrations(bool caseSensitive, bool idempotent)
+    {
+        var sourceConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineSource_{Guid.NewGuid():N}"
+        };
+        var baselineConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineReplay_{Guid.NewGuid():N}"
+        };
+        var sourceOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(sourceConnection.ConnectionString)
+            .Options;
+        var baselineOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(baselineConnection.ConnectionString)
+            .Options;
+        await using var source = new IdentityDbContext(sourceOptions);
+        await using var baseline = new IdentityDbContext(baselineOptions);
+        try
+        {
+            var masterConnection = new SqlConnectionStringBuilder(fixture.ConnectionString) { InitialCatalog = "master" };
+            await using (var master = new SqlConnection(masterConnection.ConnectionString))
+            {
+                await master.OpenAsync();
+                var collation = caseSensitive ? " COLLATE Latin1_General_100_CS_AS_SC" : "";
+                foreach (var name in new[] { sourceConnection.InitialCatalog, baselineConnection.InitialCatalog })
+                {
+                    await using var create = new SqlCommand($"CREATE DATABASE [{name}]{collation}", master);
+                    await create.ExecuteNonQueryAsync();
+                }
+            }
+            await source.Database.MigrateAsync();
+
+            var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+                .UseSqlServer(baselineConnection.ConnectionString,
+                    sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+                .Options;
+            await using (var candidate = new CandidateBaselineContext(candidateOptions))
+            {
+                if (idempotent)
+                    await ApplyCandidateScriptTwice(candidate, baselineConnection.ConnectionString);
+                await candidate.Database.MigrateAsync();
+            }
+
+            var expected = await ReadSchemaInventory(sourceConnection.ConnectionString);
+            var actual = await ReadSchemaInventory(baselineConnection.ConnectionString);
+            var missing = expected.Except(actual, StringComparer.Ordinal).ToArray();
+            var unexpected = actual.Except(expected, StringComparer.Ordinal).ToArray();
+            Assert.True(expected.SequenceEqual(actual, StringComparer.Ordinal),
+                $"Counts: {expected.Length} expected, {actual.Length} actual\nMissing: {string.Join("; ", missing.Take(10))}\nUnexpected: {string.Join("; ", unexpected.Take(10))}");
+            var auditHealth = await new AuditHealthMonitorStore(baseline).ReadAsync(CancellationToken.None);
+            Assert.True(auditHealth.AppendOnlyTriggerActive);
+            Assert.True(auditHealth.AppendOnlyFunctionIntact);
+        }
+        finally
+        {
+            await baseline.Database.EnsureDeletedAsync();
+            await source.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Applies the baseline to an empty database using the actual Identity model.</summary>
+    [Fact]
+    public async Task CandidateBaselineCreatesDatabaseWithIdentityModel()
+    {
+        var sourceConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityModelSource_{Guid.NewGuid():N}"
+        };
+        var candidateConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityModelBaseline_{Guid.NewGuid():N}"
+        };
+        var sourceOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(sourceConnection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(candidateConnection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateIdentityBaselineMigration).Assembly.FullName))
+            .Options;
+        await using var source = new IdentityDbContext(sourceOptions);
+        await using var candidate = new IdentityDbContext(candidateOptions);
+        try
+        {
+            await source.Database.MigrateAsync();
+            Assert.False(candidate.Database.HasPendingModelChanges());
+            await candidate.GetService<IMigrator>().MigrateAsync(CandidateBaselineMigration.MigrationId);
+
+            Assert.Equal(await ReadSchemaInventory(sourceConnection.ConnectionString),
+                await ReadSchemaInventory(candidateConnection.ConnectionString));
+            Assert.Equal([CandidateFollowupMigration.MigrationId], await candidate.Database.GetPendingMigrationsAsync());
+            var user = Guid.NewGuid();
+            await candidate.Database.ExecuteSqlInterpolatedAsync($"""
+                EXEC dbo.usp_CreateStandaloneUser @UserId={user}, @Email={"baseline@example.invalid"},
+                    @NormalizedEmail={"BASELINE@EXAMPLE.INVALID"};
+                """);
+            Assert.Equal("baseline@example.invalid",
+                await candidate.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+        }
+        finally
+        {
+            await candidate.Database.EnsureDeletedAsync();
+            await source.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Checks baseline history replacement against existing data and runtime permissions.</summary>
+    [Fact]
+    public async Task CandidateBaselineReplacesHistoricalMigrationHistory()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineAdoption_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            var user = Guid.NewGuid();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                EXEC dbo.usp_CreateStandaloneUser @UserId={user}, @Email={"adoption@example.invalid"},
+                    @NormalizedEmail={"ADOPTION@EXAMPLE.INVALID"};
+                CREATE USER baseline_adoption_test WITHOUT LOGIN;
+                ALTER ROLE ApiRuntime ADD MEMBER baseline_adoption_test;
+                """);
+            await db.Database.ExecuteSqlRawAsync(
+                "EXEC dbo.usp_SetAuditRetentionPolicy @Unit=N'days', @Amount=500, @Reason=N'Baseline adoption test';");
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+
+            string[] approvedPermissions =
+            [
+                Assert.Single(inventoryBefore, entry => entry.StartsWith("principal|baseline_adoption_test|", StringComparison.Ordinal)),
+                "membership|ApiRuntime|baseline_adoption_test",
+                "permission|DATABASE|||baseline_adoption_test|dbo|CONNECT|GRANT"
+            ];
+            await AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions);
+            await AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions);
+            await ApplyCandidateScriptTwice(candidate, connection.ConnectionString);
+            await candidate.Database.MigrateAsync();
+
+            Assert.Empty(await candidate.Database.GetPendingMigrationsAsync());
+            Assert.Equal(41, historyBefore.Length);
+            Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.Equal("adoption@example.invalid",
+                await db.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+            Assert.Equal(500, await db.Database.SqlQueryRaw<int>(
+                "SELECT Amount AS [Value] FROM dbo.AuditRetentionPolicy WHERE Id = 1").SingleAsync());
+            var oldMigratorError = await Assert.ThrowsAsync<SqlException>(() => db.Database.MigrateAsync());
+            Assert.Equal(2714, oldMigratorError.Number);
+            Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.True(await db.Users.AnyAsync(x => x.Id == user));
+            var followupOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+                .UseSqlServer(connection.ConnectionString,
+                    sql => sql.MigrationsAssembly(typeof(CandidateIdentityBaselineMigration).Assembly.FullName))
+                .Options;
+            await using (var followup = new IdentityDbContext(followupOptions))
+            {
+                Assert.False(followup.Database.HasPendingModelChanges());
+                await followup.Database.MigrateAsync();
+                Assert.Equal([CandidateBaselineMigration.MigrationId, CandidateFollowupMigration.MigrationId],
+                    await followup.Database.GetAppliedMigrationsAsync());
+                Assert.True(await db.Users.AnyAsync(x => x.Id == user));
+                await followup.GetService<IMigrator>().MigrateAsync(CandidateBaselineMigration.MigrationId);
+                Assert.Equal([CandidateBaselineMigration.MigrationId], await followup.Database.GetAppliedMigrationsAsync());
+            }
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            await Assert.ThrowsAsync<NotSupportedException>(() =>
+                candidate.GetService<IMigrator>().MigrateAsync("0"));
+            Assert.Equal([CandidateBaselineMigration.MigrationId], await candidate.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.True(await db.Users.AnyAsync(x => x.Id == user));
+            var health = await new AuditHealthMonitorStore(db).ReadAsync(CancellationToken.None);
+            Assert.True(health.AppendOnlyTriggerActive);
+            Assert.True(health.AppendOnlyFunctionIntact);
+        }
+        finally
+        {
+            await candidate.Database.CloseConnectionAsync();
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rolls back deleted history if inserting the replacement baseline marker fails.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionRollsBackOnInsertFailure()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineAtomicity_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER TABLE dbo.__EFMigrationsHistory ADD CONSTRAINT CK_RejectCandidateBaseline
+                    CHECK (MigrationId <> N'20261228000000_CandidateBaseline');
+                """);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<SqlException>(() => AdoptCandidateBaselineForTest(db, candidate, expectedInventory, []));
+
+            Assert.Equal(547, error.Number);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(41, historyBefore.Length);
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects an unadopted existing database without retaining partial baseline changes.</summary>
+    /// <param name="idempotent">Whether to use the generated idempotent script.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CandidateBaselineRejectsUnadoptedDatabaseWithoutChanges(bool idempotent)
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineUnadopted_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            await db.Database.MigrateAsync();
+            var user = Guid.NewGuid();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                EXEC dbo.usp_CreateStandaloneUser @UserId={user}, @Email={"unadopted@example.invalid"},
+                    @NormalizedEmail={"UNADOPTED@EXAMPLE.INVALID"};
+                DROP ROLE AccountDeletionRecoveryRuntime;
+                """);
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<SqlException>(() => idempotent
+                ? ApplyCandidateScriptTwice(candidate, connection.ConnectionString)
+                : candidate.Database.MigrateAsync());
+
+            Assert.Equal(15023, error.Number);
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.DoesNotContain(CandidateBaselineMigration.MigrationId, historyBefore);
+            Assert.Equal("unadopted@example.invalid",
+                await db.Users.Where(x => x.Id == user).Select(x => x.Email).SingleAsync());
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects incomplete or unexpected history without inserting a baseline marker.</summary>
+    /// <param name="unexpected">Whether to add an unknown migration rather than leave history incomplete.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CandidateBaselineAdoptionRejectsUnrecognizedHistory(bool unexpected)
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineRejection_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            await db.GetService<IMigrator>().MigrateAsync(unexpected ? null : "20261220130000_CoordinatedAuditCleanup");
+            if (unexpected)
+                await db.Database.ExecuteSqlRawAsync("""
+                    INSERT dbo.__EFMigrationsHistory (MigrationId, ProductVersion)
+                    VALUES (N'20990101000000_Unexpected', N'10.0.0');
+                    """);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => AdoptCandidateBaselineForTest(db, candidate, [], []));
+
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.DoesNotContain(CandidateBaselineMigration.MigrationId, historyBefore);
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects schema or permission drift before replacing migration history.</summary>
+    /// <param name="drift">The kind of unreviewed drift to introduce.</param>
+    [Theory]
+    [InlineData("column")]
+    [InlineData("trigger")]
+    [InlineData("audit-definition")]
+    [InlineData("procedure")]
+    [InlineData("grant")]
+    [InlineData("public-grant")]
+    [InlineData("guest-grant")]
+    [InlineData("revoked-grant")]
+    [InlineData("missing-policy")]
+    [InlineData("missing-recovery")]
+    public async Task CandidateBaselineAdoptionRejectsSchemaDrift(string drift)
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineDrift_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            string[] approvedPermissions = [];
+            switch (drift)
+            {
+                case "column":
+                    await db.Database.ExecuteSqlRawAsync("ALTER TABLE dbo.Users ADD BaselineUnexpected bit NULL;");
+                    break;
+                case "trigger":
+                    await db.Database.ExecuteSqlRawAsync("DISABLE TRIGGER dbo.TR_AuditRecords_AppendOnly ON dbo.AuditRecords;");
+                    break;
+                case "audit-definition":
+                    await db.Database.ExecuteSqlRawAsync("""
+                        ALTER TRIGGER dbo.TR_AuditRecords_AppendOnly ON dbo.AuditRecords INSTEAD OF UPDATE, DELETE AS
+                        BEGIN SET NOCOUNT ON; THROW 51009, 'Audit records are append-only.', 1; END
+                        """);
+                    break;
+                case "procedure":
+                    await db.Database.ExecuteSqlRawAsync("ALTER PROCEDURE dbo.usp_GetAuditHealth AS SELECT 1 AS Unexpected;");
+                    break;
+                case "grant":
+                    await db.Database.ExecuteSqlRawAsync("""
+                        CREATE USER baseline_unexpected_test WITHOUT LOGIN;
+                        GRANT SELECT ON dbo.Users TO baseline_unexpected_test;
+                        """);
+                    var grantInventory = await ReadSchemaInventory(connection.ConnectionString);
+                    approvedPermissions =
+                    [
+                        Assert.Single(grantInventory, entry => entry.StartsWith("principal|baseline_unexpected_test|", StringComparison.Ordinal)),
+                        "permission|DATABASE|||baseline_unexpected_test|dbo|CONNECT|GRANT"
+                    ];
+                    break;
+                case "public-grant":
+                    await db.Database.ExecuteSqlRawAsync("GRANT SELECT ON dbo.Users TO public;");
+                    break;
+                case "guest-grant":
+                    await db.Database.ExecuteSqlRawAsync("GRANT SELECT ON dbo.Users TO guest;");
+                    break;
+                case "missing-policy":
+                    await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.AuditRetentionPolicy;");
+                    break;
+                case "missing-recovery":
+                    await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.DeletionRecoveryState;");
+                    break;
+                case "revoked-grant":
+                    await db.Database.ExecuteSqlRawAsync("REVOKE EXECUTE ON dbo.usp_CreateStandaloneUser FROM ApiRuntime;");
+                    break;
+                default:
+                    throw new InvalidOperationException("Unknown test drift.");
+            }
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions));
+
+            Assert.Contains("differs from the reviewed baseline", error.Message);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects replacement of an approved user by a different principal with the same name.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionRejectsReplacedPrincipal()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselinePrincipal_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE USER baseline_principal_test WITHOUT LOGIN;
+                ALTER ROLE ApiRuntime ADD MEMBER baseline_principal_test;
+                """);
+            var before = await ReadSchemaInventory(connection.ConnectionString);
+            var principal = Assert.Single(before, x => x.StartsWith("principal|baseline_principal_test|", StringComparison.Ordinal));
+            string[] approvedPermissions =
+            [
+                principal,
+                "membership|ApiRuntime|baseline_principal_test",
+                "permission|DATABASE|||baseline_principal_test|dbo|CONNECT|GRANT"
+            ];
+            await db.Database.ExecuteSqlRawAsync("""
+                ALTER ROLE ApiRuntime DROP MEMBER baseline_principal_test;
+                DROP USER baseline_principal_test;
+                CREATE USER baseline_principal_test WITHOUT LOGIN;
+                ALTER ROLE ApiRuntime ADD MEMBER baseline_principal_test;
+                """);
+            var replaced = await ReadSchemaInventory(connection.ConnectionString);
+            Assert.DoesNotContain(principal, replaced);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions));
+
+            Assert.Contains("differs from the reviewed baseline", error.Message);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(replaced, await ReadSchemaInventory(connection.ConnectionString));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Rejects a grant on another schema even when an equivalent grant was approved.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionRejectsGrantOnDifferentSchema()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineSchemaGrant_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            await db.Database.ExecuteSqlRawAsync("""
+                EXEC(N'CREATE SCHEMA baseline_schema_a AUTHORIZATION dbo;');
+                EXEC(N'CREATE SCHEMA baseline_schema_b AUTHORIZATION dbo;');
+                GRANT SELECT ON SCHEMA::baseline_schema_a TO public;
+                """);
+            var approvedPermissions = (await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true))
+                .Except(expectedInventory, StringComparer.Ordinal).ToArray();
+            Assert.Equal(3, approvedPermissions.Length);
+            Assert.Contains("permission|SCHEMA|baseline_schema_a||public|dbo|SELECT|GRANT", approvedPermissions);
+            await db.Database.ExecuteSqlRawAsync("GRANT SELECT ON SCHEMA::baseline_schema_b TO public;");
+            var inventoryBefore = await ReadSchemaInventory(connection.ConnectionString);
+            var historyBefore = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AdoptCandidateBaselineForTest(db, candidate, expectedInventory, approvedPermissions));
+
+            Assert.Contains("differs from the reviewed baseline", error.Message);
+            Assert.Contains("permission|SCHEMA|baseline_schema_b||public|dbo|SELECT|GRANT", error.Message);
+            Assert.Equal(historyBefore, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(inventoryBefore, await ReadSchemaInventory(connection.ConnectionString));
+        }
+        finally
+        {
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Normalizes only SQL code and comment newlines, preserving quoted contents.</summary>
+    [Fact]
+    public void CandidateBaselineNormalizesOnlyUnquotedSqlNewlines()
+    {
+        const string input = "SELECT N'a''\r\nb', [x]]\r\ny], \"q\"\"\r\nr\";\r\n-- '\r\n/* [ /* nested */\r\n */\r\nSELECT 1;";
+        const string expected = "SELECT N'a''\r\nb', [x]]\r\ny], \"q\"\"\r\nr\";\n-- '\n/* [ /* nested */\n */\nSELECT 1;";
+
+        Assert.Equal(expected, NormalizeSqlCodeNewlines(input));
+        Assert.Equal(input, NormalizeSqlCodeNewlines(expected, useCrLf: true));
+        Assert.NotEqual(expected, NormalizeSqlCodeNewlines(input.Replace("a''\r\nb", "a''\nb", StringComparison.Ordinal)));
+        Assert.NotEqual(expected, NormalizeSqlCodeNewlines(input.Replace("x]]\r\ny", "x]]\ny", StringComparison.Ordinal)));
+        Assert.NotEqual(expected, NormalizeSqlCodeNewlines(input.Replace("q\"\"\r\nr", "q\"\"\nr", StringComparison.Ordinal)));
+    }
+
+    /// <summary>Rejects SQL fragments that cannot be safely normalized.</summary>
+    /// <param name="sql">A SQL fragment with an unsafe token or newline.</param>
+    [Theory]
+    [InlineData("SELECT 'unterminated")]
+    [InlineData("SELECT [unterminated")]
+    [InlineData("SELECT \"unterminated")]
+    [InlineData("/* outer /* nested */")]
+    [InlineData("-- comment\rSELECT N'x\r\ny'")]
+    public void CandidateBaselineRejectsUnsafeSqlNormalization(string sql) =>
+        Assert.Throws<InvalidOperationException>(() => NormalizeSqlCodeNewlines(sql));
+
+    /// <summary>Compares equivalent SQL Server module definitions across line-ending conventions.</summary>
+    [Fact]
+    public async Task CandidateBaselineRecognizesEquivalentModuleLineEndings()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineNewlines_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var candidate = new CandidateBaselineContext(options);
+        try
+        {
+            await candidate.Database.MigrateAsync();
+            const string prefix = "module|dbo.usp_CreateStandaloneUser|";
+            var exactBefore = (await ReadSchemaInventory(connection.ConnectionString))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+            var normalizedBefore = (await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+
+            await using (var sql = new SqlConnection(connection.ConnectionString))
+            {
+                await sql.OpenAsync();
+                await using var command = sql.CreateCommand();
+                command.CommandText = "SELECT OBJECT_DEFINITION(OBJECT_ID(N'dbo.usp_CreateStandaloneUser'))";
+                var definition = Assert.IsType<string>(await command.ExecuteScalarAsync());
+                var lfDefinition = NormalizeSqlCodeNewlines(definition);
+                var alternate = definition == lfDefinition
+                    ? NormalizeSqlCodeNewlines(definition, useCrLf: true)
+                    : lfDefinition;
+                Assert.NotEqual(definition, alternate);
+                command.CommandText = "DROP PROCEDURE dbo.usp_CreateStandaloneUser";
+                await command.ExecuteNonQueryAsync();
+                command.CommandText = alternate;
+                await command.ExecuteNonQueryAsync();
+                command.CommandText = "GRANT EXECUTE ON dbo.usp_CreateStandaloneUser TO ApiRuntime";
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var exactAfter = (await ReadSchemaInventory(connection.ConnectionString))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+            var normalizedAfter = (await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true))
+                .Single(entry => entry.StartsWith(prefix, StringComparison.Ordinal));
+            Assert.NotEqual(exactBefore, exactAfter);
+            Assert.Equal(normalizedBefore, normalizedAfter);
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            var identityOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+                .UseSqlServer(connection.ConnectionString)
+                .Options;
+            await using var identity = new IdentityDbContext(identityOptions);
+            await AdoptCandidateBaselineForTest(identity, candidate, expectedInventory, []);
+        }
+        finally
+        {
+            await candidate.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Waits for an active EF migration lock before adopting the baseline.</summary>
+    [Fact]
+    public async Task CandidateBaselineAdoptionWaitsForMigrationLock()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineLock_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(connection.ConnectionString)
+            .Options;
+        var candidateOptions = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var db = new IdentityDbContext(options);
+        await using var holder = new IdentityDbContext(options);
+        await using var candidate = new CandidateBaselineContext(candidateOptions);
+        try
+        {
+            var expectedInventory = await CreateCandidateSchemaInventory();
+            await db.Database.MigrateAsync();
+            await holder.Database.OpenConnectionAsync();
+            await using (await holder.GetService<IHistoryRepository>().AcquireDatabaseLockAsync())
+            {
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                var error = await Record.ExceptionAsync(() =>
+                    AdoptCandidateBaselineForTest(db, candidate, expectedInventory, [], cancellation.Token));
+                Assert.True(cancellation.IsCancellationRequested);
+                Assert.True(error is OperationCanceledException or SqlException, $"Unexpected error: {error}");
+                Assert.DoesNotContain(CandidateBaselineMigration.MigrationId, await db.Database.GetAppliedMigrationsAsync());
+            }
+            await holder.Database.CloseConnectionAsync();
+            await AdoptCandidateBaselineForTest(db, candidate, expectedInventory, []);
+            Assert.Contains(CandidateBaselineMigration.MigrationId, await db.Database.GetAppliedMigrationsAsync());
+        }
+        finally
+        {
+            await holder.Database.CloseConnectionAsync();
+            await db.Database.EnsureDeletedAsync();
+        }
+    }
+
+    private static async Task AdoptCandidateBaselineForTest(
+        IdentityDbContext db, CandidateBaselineContext candidate, string[] expectedInventory,
+        string[] approvedExtraPermissions, CancellationToken cancellationToken = default)
+    {
+        var expected = db.Database.GetMigrations().ToHashSet(StringComparer.Ordinal);
+        await db.Database.OpenConnectionAsync(cancellationToken);
+        try
+        {
+            await using var migrationLock = await db.GetService<IHistoryRepository>().AcquireDatabaseLockAsync(cancellationToken);
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+            var applied = await db.Database.SqlQueryRaw<string>("""
+                SELECT MigrationId AS [Value] FROM dbo.__EFMigrationsHistory WITH (UPDLOCK, HOLDLOCK)
+                """).ToArrayAsync(cancellationToken);
+            var alreadyAdopted = applied.Length == 1 &&
+                applied[0] == CandidateBaselineMigration.MigrationId;
+            if (!alreadyAdopted && !expected.SetEquals(applied))
+                throw new InvalidOperationException("The historical migration history does not match the candidate baseline.");
+            var connection = (SqlConnection)db.Database.GetDbConnection();
+            var sqlTransaction = (SqlTransaction)transaction.GetDbTransaction();
+            var actualInventory = await ReadSchemaInventory(connection, sqlTransaction, normalizeModules: true);
+            static IEnumerable<string> ImmutableInventory(IEnumerable<string> inventory) =>
+                inventory.Where(entry => !entry.StartsWith("seed|AuditRetentionPolicy|", StringComparison.Ordinal)
+                    && !entry.StartsWith("seed|DeletionRecoveryState|", StringComparison.Ordinal));
+            var approvedInventory = ImmutableInventory(expectedInventory).Concat(approvedExtraPermissions).ToHashSet(StringComparer.Ordinal);
+            var actual = ImmutableInventory(actualInventory).ToHashSet(StringComparer.Ordinal);
+            if (!approvedInventory.SetEquals(actual))
+                throw new InvalidOperationException(
+                    $"The database differs from the reviewed baseline. Missing: {string.Join("; ", approvedInventory.Except(actual).Take(10))}. " +
+                    $"Unexpected: {string.Join("; ", actual.Except(approvedInventory).Take(10))}.");
+            if (!alreadyAdopted)
+            {
+                await db.Database.ExecuteSqlRawAsync("DELETE FROM dbo.__EFMigrationsHistory", cancellationToken);
+                var script = candidate.GetService<IHistoryRepository>().GetInsertScript(
+                    new HistoryRow(CandidateBaselineMigration.MigrationId, ProductInfo.GetVersion()));
+                await db.Database.ExecuteSqlRawAsync(script, cancellationToken);
+            }
+            await transaction.CommitAsync(cancellationToken);
+        }
+        finally
+        {
+            await db.Database.CloseConnectionAsync();
+        }
+    }
+
+    private async Task<string[]> CreateCandidateSchemaInventory()
+    {
+        var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityBaselineReference_{Guid.NewGuid():N}"
+        };
+        var options = new DbContextOptionsBuilder<CandidateBaselineContext>()
+            .UseSqlServer(connection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(CandidateBaselineContext).Assembly.FullName))
+            .Options;
+        await using var candidate = new CandidateBaselineContext(options);
+        try
+        {
+            await candidate.Database.MigrateAsync();
+            return await ReadSchemaInventory(connection.ConnectionString, normalizeModules: true);
+        }
+        finally
+        {
+            await candidate.Database.EnsureDeletedAsync();
+        }
+    }
+
+    private static async Task ApplyCandidateScriptTwice(CandidateBaselineContext candidate, string connectionString)
+    {
+        var script = candidate.GetService<IMigrator>().GenerateScript(options: MigrationsSqlGenerationOptions.Idempotent);
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        for (var pass = 0; pass < 2; pass++)
+        {
+            foreach (var batch in Regex.Split(script, @"(?im)^[ \t]*GO[ \t]*\r?$"))
+            {
+                if (string.IsNullOrWhiteSpace(batch))
+                    continue;
+                await using var command = new SqlCommand(batch, connection) { CommandTimeout = 120 };
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+    }
+
+    private static async Task<string[]> ReadSchemaInventory(string connectionString, bool normalizeModules = false)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        return await ReadSchemaInventory(connection, null, normalizeModules);
+    }
+
+    private static async Task<string[]> ReadSchemaInventory(
+        SqlConnection connection, SqlTransaction? transaction, bool normalizeModules = false)
+    {
+        const string query = """
+            SELECT N'object|' + SCHEMA_NAME(schema_id) COLLATE DATABASE_DEFAULT + N'.' + name COLLATE DATABASE_DEFAULT + N'|' + type COLLATE DATABASE_DEFAULT
+            FROM sys.objects WHERE is_ms_shipped = 0 AND type IN ('U', 'P', 'FN', 'IF', 'TF', 'TR', 'V', 'C', 'D', 'F', 'PK', 'UQ')
+              AND name <> N'__EFMigrationsHistory' AND (parent_object_id = 0 OR OBJECT_NAME(parent_object_id) <> N'__EFMigrationsHistory')
+            UNION ALL
+            SELECT N'column|' + OBJECT_SCHEMA_NAME(c.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(c.object_id) COLLATE DATABASE_DEFAULT
+              + N'.' + c.name COLLATE DATABASE_DEFAULT + N'|' + TYPE_NAME(c.user_type_id) COLLATE DATABASE_DEFAULT
+              + N'|' + CONVERT(nvarchar(10), c.max_length) + N'|' + CONVERT(nvarchar(10), c.precision) + N'|' + CONVERT(nvarchar(10), c.scale)
+              + N'|' + CONVERT(nvarchar(1), c.is_nullable) + N'|' + CONVERT(nvarchar(1), c.is_identity)
+              + N'|' + CONVERT(nvarchar(1), c.is_computed) + N'|' + COALESCE(c.collation_name COLLATE DATABASE_DEFAULT, N'')
+              + N'|' + c.generated_always_type_desc COLLATE DATABASE_DEFAULT
+              + N'|' + CONVERT(nvarchar(1), c.is_rowguidcol) + N'|' + CONVERT(nvarchar(1), c.is_filestream)
+              + N'|' + CONVERT(nvarchar(1), c.is_sparse) + N'|' + CONVERT(nvarchar(1), c.is_column_set)
+              + N'|' + CONVERT(nvarchar(1), c.is_hidden) + N'|' + CONVERT(nvarchar(1), c.is_masked)
+              + N'|' + CONVERT(nvarchar(1), c.is_ansi_padded)
+            FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id
+            WHERE t.is_ms_shipped = 0 AND t.name <> N'__EFMigrationsHistory'
+            UNION ALL
+            SELECT N'identity-column|' + OBJECT_SCHEMA_NAME(c.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(c.object_id) COLLATE DATABASE_DEFAULT
+              + N'.' + c.name COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(100), c.seed_value)
+              + N'|' + CONVERT(nvarchar(100), c.increment_value) + N'|' + CONVERT(nvarchar(1), c.is_not_for_replication)
+            FROM sys.identity_columns c JOIN sys.tables t ON t.object_id = c.object_id
+            WHERE t.is_ms_shipped = 0 AND t.name <> N'__EFMigrationsHistory'
+            UNION ALL
+            SELECT N'schema|' + name COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(principal_id) COLLATE DATABASE_DEFAULT
+            FROM sys.schemas
+            UNION ALL
+            SELECT N'module|' + OBJECT_SCHEMA_NAME(m.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(m.object_id) COLLATE DATABASE_DEFAULT
+              + N'|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', m.definition), 2), N'<null>')
+              + N'|' + CONVERT(nvarchar(1), m.uses_ansi_nulls) + N'|' + CONVERT(nvarchar(1), m.uses_quoted_identifier)
+              + N'|' + COALESCE(CONVERT(nvarchar(12), m.execute_as_principal_id), N'')
+            FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id
+            WHERE o.is_ms_shipped = 0 AND o.type IN ('P', 'FN', 'IF', 'TF', 'TR', 'V')
+            UNION ALL
+            SELECT N'trigger|' + OBJECT_SCHEMA_NAME(t.parent_id) COLLATE DATABASE_DEFAULT + N'.' + t.name COLLATE DATABASE_DEFAULT
+              + N'|' + CONVERT(nvarchar(1), t.is_disabled) + N'|' + CONVERT(nvarchar(1), t.is_instead_of_trigger)
+            FROM sys.triggers t WHERE t.is_ms_shipped = 0
+            UNION ALL
+            SELECT N'role|' + name COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(owning_principal_id) COLLATE DATABASE_DEFAULT
+            FROM sys.database_principals WHERE type = 'R' AND is_fixed_role = 0 AND name <> N'public'
+            UNION ALL
+            SELECT N'principal|' + name COLLATE DATABASE_DEFAULT + N'|' + type COLLATE DATABASE_DEFAULT
+              + N'|' + authentication_type_desc COLLATE DATABASE_DEFAULT
+              + N'|' + COALESCE(CONVERT(nvarchar(170), sid, 2), N'')
+              + N'|' + COALESCE(default_schema_name COLLATE DATABASE_DEFAULT, N'')
+            FROM sys.database_principals WHERE principal_id > 4 AND type IN ('S', 'U', 'G', 'E', 'X', 'C', 'K')
+            UNION ALL
+            SELECT N'membership|' + USER_NAME(role_principal_id) COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(member_principal_id) COLLATE DATABASE_DEFAULT
+            FROM sys.database_role_members
+            UNION ALL
+            SELECT N'permission|' + p.class_desc COLLATE DATABASE_DEFAULT + N'|'
+              + CASE p.class
+                  WHEN 0 THEN N''
+                  WHEN 1 THEN COALESCE(OBJECT_SCHEMA_NAME(p.major_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(p.major_id) COLLATE DATABASE_DEFAULT, N'#' + CONVERT(nvarchar(12), p.major_id))
+                  WHEN 3 THEN COALESCE(SCHEMA_NAME(p.major_id) COLLATE DATABASE_DEFAULT, N'#' + CONVERT(nvarchar(12), p.major_id))
+                  ELSE N'#' + CONVERT(nvarchar(12), p.major_id)
+                END
+              + N'|' + CASE WHEN p.minor_id = 0 THEN N''
+                  WHEN p.class = 1 THEN COALESCE(COL_NAME(p.major_id, p.minor_id) COLLATE DATABASE_DEFAULT, N'#' + CONVERT(nvarchar(12), p.minor_id))
+                  ELSE N'#' + CONVERT(nvarchar(12), p.minor_id) END
+              + N'|' + USER_NAME(p.grantee_principal_id) COLLATE DATABASE_DEFAULT + N'|' + USER_NAME(p.grantor_principal_id) COLLATE DATABASE_DEFAULT
+              + N'|' + p.permission_name COLLATE DATABASE_DEFAULT + N'|' + p.state_desc COLLATE DATABASE_DEFAULT
+            FROM sys.database_permissions p
+            UNION ALL
+            SELECT N'index|' + OBJECT_SCHEMA_NAME(i.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(i.object_id) COLLATE DATABASE_DEFAULT
+              + N'.' + i.name COLLATE DATABASE_DEFAULT + N'|' + i.type_desc COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(1), i.is_unique)
+              + N'|' + CONVERT(nvarchar(1), i.is_primary_key) + N'|' + CONVERT(nvarchar(1), i.is_unique_constraint)
+              + N'|' + CONVERT(nvarchar(1), i.is_disabled)
+              + N'|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', i.filter_definition), 2), N'')
+            FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id
+            WHERE t.is_ms_shipped = 0 AND t.name <> N'__EFMigrationsHistory' AND i.name IS NOT NULL
+            UNION ALL
+            SELECT N'index-column|' + OBJECT_SCHEMA_NAME(i.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(i.object_id) COLLATE DATABASE_DEFAULT
+              + N'.' + i.name COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(10), ic.index_column_id)
+              + N'|' + COL_NAME(ic.object_id, ic.column_id) COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(10), ic.key_ordinal)
+              + N'|' + CONVERT(nvarchar(1), ic.is_included_column) + N'|' + CONVERT(nvarchar(1), ic.is_descending_key)
+            FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+              JOIN sys.tables t ON t.object_id = i.object_id
+            WHERE t.is_ms_shipped = 0 AND t.name <> N'__EFMigrationsHistory' AND i.name IS NOT NULL
+            UNION ALL
+            SELECT N'constraint|' + name COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', definition), 2)
+              + N'|' + CONVERT(nvarchar(1), is_disabled) + N'|' + CONVERT(nvarchar(1), is_not_trusted)
+            FROM sys.check_constraints WHERE OBJECT_NAME(parent_object_id) <> N'__EFMigrationsHistory'
+            UNION ALL
+            SELECT N'default|' + name COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', definition), 2)
+            FROM sys.default_constraints WHERE OBJECT_NAME(parent_object_id) <> N'__EFMigrationsHistory'
+            UNION ALL
+            SELECT N'computed-column|' + OBJECT_SCHEMA_NAME(c.object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(c.object_id) COLLATE DATABASE_DEFAULT
+              + N'.' + c.name COLLATE DATABASE_DEFAULT + N'|' + CONVERT(nvarchar(64), HASHBYTES('SHA2_256', c.definition), 2)
+              + N'|' + CONVERT(nvarchar(1), c.is_persisted)
+            FROM sys.computed_columns c JOIN sys.tables t ON t.object_id = c.object_id
+            WHERE t.is_ms_shipped = 0 AND t.name <> N'__EFMigrationsHistory'
+            UNION ALL
+            SELECT N'foreign-key|' + OBJECT_SCHEMA_NAME(f.parent_object_id) COLLATE DATABASE_DEFAULT + N'.' + f.name COLLATE DATABASE_DEFAULT
+              + N'|' + OBJECT_SCHEMA_NAME(f.referenced_object_id) COLLATE DATABASE_DEFAULT + N'.' + OBJECT_NAME(f.referenced_object_id) COLLATE DATABASE_DEFAULT
+              + N'|' + CONVERT(nvarchar(10), fc.constraint_column_id)
+              + N'|' + COL_NAME(fc.parent_object_id, fc.parent_column_id) COLLATE DATABASE_DEFAULT
+              + N'|' + COL_NAME(fc.referenced_object_id, fc.referenced_column_id) COLLATE DATABASE_DEFAULT
+              + N'|' + f.delete_referential_action_desc COLLATE DATABASE_DEFAULT + N'|' + f.update_referential_action_desc COLLATE DATABASE_DEFAULT
+              + N'|' + CONVERT(nvarchar(1), f.is_disabled) + N'|' + CONVERT(nvarchar(1), f.is_not_trusted)
+            FROM sys.foreign_keys f JOIN sys.foreign_key_columns fc ON fc.constraint_object_id = f.object_id
+            UNION ALL
+            SELECT N'table-type-column|' + SCHEMA_NAME(t.schema_id) COLLATE DATABASE_DEFAULT + N'.' + t.name COLLATE DATABASE_DEFAULT
+              + N'.' + c.name COLLATE DATABASE_DEFAULT + N'|' + TYPE_NAME(c.user_type_id) COLLATE DATABASE_DEFAULT
+              + N'|' + CONVERT(nvarchar(10), c.column_id) + N'|' + CONVERT(nvarchar(10), c.max_length)
+              + N'|' + CONVERT(nvarchar(10), c.precision) + N'|' + CONVERT(nvarchar(10), c.scale)
+              + N'|' + CONVERT(nvarchar(1), c.is_nullable)
+              + N'|' + COALESCE(c.collation_name COLLATE DATABASE_DEFAULT, N'')
+            FROM sys.table_types t JOIN sys.columns c ON c.object_id = t.type_table_object_id
+            WHERE t.is_user_defined = 1
+            UNION ALL
+            SELECT N'seed|Permissions|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.Permissions ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
+            UNION ALL
+            SELECT N'seed|Roles|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.Roles ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
+            UNION ALL
+            SELECT N'seed|RolePermissions|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.RolePermissions ORDER BY RoleId, PermissionId FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
+            UNION ALL
+            SELECT N'seed-invariant|AuditRetentionPolicy|' + CONVERT(nvarchar(20), COUNT_BIG(*)) FROM dbo.AuditRetentionPolicy WHERE Id = 1
+            UNION ALL
+            SELECT N'seed-invariant|DeletionRecoveryState|' + CONVERT(nvarchar(20), COUNT_BIG(*)) FROM dbo.DeletionRecoveryState WHERE Id = 1
+            UNION ALL
+            SELECT N'seed|AuditRetentionPolicy|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.AuditRetentionPolicy ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>')
+            UNION ALL
+            SELECT N'seed|DeletionRecoveryState|' + COALESCE(CONVERT(nvarchar(64), HASHBYTES('SHA2_256', (SELECT * FROM dbo.DeletionRecoveryState ORDER BY Id FOR JSON PATH, INCLUDE_NULL_VALUES)), 2), N'<null>');
+            """;
+        await using var command = new SqlCommand(query, connection, transaction) { CommandTimeout = 120 };
+        var entries = new List<string>();
+        await using (var reader = await command.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                entries.Add(reader.GetString(0));
+        }
+        if (normalizeModules)
+        {
+            entries.RemoveAll(entry => entry.StartsWith("module|", StringComparison.Ordinal)
+                && !entry.StartsWith("module|dbo.TR_AuditRecords_AppendOnly|", StringComparison.Ordinal));
+            await using var modules = new SqlCommand("""
+                SELECT OBJECT_SCHEMA_NAME(m.object_id), OBJECT_NAME(m.object_id), m.definition,
+                    m.uses_ansi_nulls, m.uses_quoted_identifier, m.execute_as_principal_id
+                FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id
+                WHERE o.is_ms_shipped = 0 AND o.type IN ('P', 'FN', 'IF', 'TF', 'TR', 'V')
+                  AND NOT (OBJECT_SCHEMA_NAME(m.object_id) = N'dbo' AND OBJECT_NAME(m.object_id) = N'TR_AuditRecords_AppendOnly');
+                """, connection, transaction) { CommandTimeout = 120 };
+            var encoding = new UnicodeEncoding(false, false, true);
+            await using var reader = await modules.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var definitionHash = reader.IsDBNull(2) ? "<null>" :
+                    Convert.ToHexString(SHA256.HashData(encoding.GetBytes(NormalizeSqlCodeNewlines(reader.GetString(2)))));
+                var executeAs = reader.IsDBNull(5) ? "" : reader.GetInt32(5).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                entries.Add($"module|{reader.GetString(0)}.{reader.GetString(1)}|{definitionHash}|{(reader.GetBoolean(3) ? 1 : 0)}|{(reader.GetBoolean(4) ? 1 : 0)}|{executeAs}");
+            }
+        }
+        return entries.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static string NormalizeSqlCodeNewlines(string text, bool useCrLf = false)
+    {
+        var result = new StringBuilder(text.Length);
+        var state = SqlTokenState.Code;
+        var blockDepth = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var current = text[i];
+            var next = i + 1 < text.Length ? text[i + 1] : '\0';
+            if (current == '\r' && state is (SqlTokenState.Code or SqlTokenState.LineComment or SqlTokenState.BlockComment))
+            {
+                if (next != '\n')
+                    throw new InvalidOperationException("The SQL module contains an unsupported bare carriage return.");
+                continue;
+            }
+            if (current == '\n' && useCrLf &&
+                state is (SqlTokenState.Code or SqlTokenState.LineComment or SqlTokenState.BlockComment))
+                result.Append('\r');
+            result.Append(current);
+            switch (state)
+            {
+                case SqlTokenState.LineComment:
+                    if (current == '\n')
+                        state = SqlTokenState.Code;
+                    break;
+                case SqlTokenState.BlockComment:
+                    if (current == '/' && next == '*')
+                    {
+                        result.Append(next);
+                        i++;
+                        blockDepth++;
+                    }
+                    else if (current == '*' && next == '/')
+                    {
+                        result.Append(next);
+                        i++;
+                        if (--blockDepth == 0)
+                            state = SqlTokenState.Code;
+                    }
+                    break;
+                case SqlTokenState.String:
+                case SqlTokenState.QuotedIdentifier:
+                case SqlTokenState.BracketedIdentifier:
+                    var terminator = state switch
+                    {
+                        SqlTokenState.String => '\'',
+                        SqlTokenState.QuotedIdentifier => '"',
+                        _ => ']'
+                    };
+                    if (current == terminator)
+                    {
+                        if (next == terminator)
+                        {
+                            result.Append(next);
+                            i++;
+                        }
+                        else
+                        {
+                            state = SqlTokenState.Code;
+                        }
+                    }
+                    break;
+                case SqlTokenState.Code:
+                    if (current == '\'')
+                        state = SqlTokenState.String;
+                    else if (current == '"')
+                        state = SqlTokenState.QuotedIdentifier;
+                    else if (current == '[')
+                        state = SqlTokenState.BracketedIdentifier;
+                    else if (current == '-' && next == '-')
+                    {
+                        result.Append(next);
+                        i++;
+                        state = SqlTokenState.LineComment;
+                    }
+                    else if (current == '/' && next == '*')
+                    {
+                        result.Append(next);
+                        i++;
+                        blockDepth = 1;
+                        state = SqlTokenState.BlockComment;
+                    }
+                    break;
+            }
+        }
+        if (state is not (SqlTokenState.Code or SqlTokenState.LineComment))
+            throw new InvalidOperationException("The SQL module contains an unterminated token.");
+        return result.ToString();
+    }
+
+    private enum SqlTokenState
+    {
+        Code,
+        String,
+        QuotedIdentifier,
+        BracketedIdentifier,
+        LineComment,
+        BlockComment
+    }
 
     /// <summary>Initializes existing active accounts from email without restoring deleted profile data.</summary>
     /// <returns>A task representing the asynchronous operation.</returns>
