@@ -10,6 +10,7 @@
     <Project Path="src/Identity.ServiceDefaults/Identity.ServiceDefaults.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Identity.HistoricalMigrations/Identity.HistoricalMigrations.csproj" />
     <Project Path="tests/Identity.IntegrationTests/Identity.IntegrationTests.csproj" Id="7343bb53-7377-4c0e-a608-1cdc44af1ab3" />
     <Project Path="tests/Identity.UnitTests/Identity.UnitTests.csproj" Id="3c26635e-fcf0-4abf-960e-5cdfd89a6cc5" />
   </Folder>

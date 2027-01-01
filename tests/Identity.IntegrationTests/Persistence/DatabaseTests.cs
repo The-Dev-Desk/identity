@@ -1,3 +1,5 @@
+extern alias historical;
+
 using System.Data;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,6 +17,7 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Xunit;
+using HistoricalMigrationsAssembly = historical::Identity.HistoricalMigrations.HistoricalMigrationsAssembly;
 
 namespace Identity.IntegrationTests.Persistence;
 
@@ -96,6 +99,44 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
         finally
         {
             await baseline.Database.EnsureDeletedAsync();
+            await source.Database.EnsureDeletedAsync();
+        }
+    }
+
+    /// <summary>Checks that the isolated historical assembly reproduces the deployed migration chain.</summary>
+    [Fact]
+    public async Task HistoricalMigrationAssemblyMatchesCurrentMigrations()
+    {
+        var sourceConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityHistorySource_{Guid.NewGuid():N}"
+        };
+        var archiveConnection = new SqlConnectionStringBuilder(fixture.ConnectionString)
+        {
+            InitialCatalog = $"IdentityHistoryArchive_{Guid.NewGuid():N}"
+        };
+        var sourceOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(sourceConnection.ConnectionString)
+            .Options;
+        var archiveOptions = new DbContextOptionsBuilder<IdentityDbContext>()
+            .UseSqlServer(archiveConnection.ConnectionString,
+                sql => sql.MigrationsAssembly(typeof(HistoricalMigrationsAssembly).Assembly.FullName))
+            .Options;
+        await using var source = new IdentityDbContext(sourceOptions);
+        await using var archive = new IdentityDbContext(archiveOptions);
+        try
+        {
+            Assert.Equal(source.Database.GetMigrations(), archive.Database.GetMigrations());
+            await source.Database.MigrateAsync();
+            await archive.Database.MigrateAsync();
+
+            Assert.Equal(await source.Database.GetAppliedMigrationsAsync(), await archive.Database.GetAppliedMigrationsAsync());
+            Assert.Equal(await ReadSchemaInventory(sourceConnection.ConnectionString, normalizeModules: true),
+                await ReadSchemaInventory(archiveConnection.ConnectionString, normalizeModules: true));
+        }
+        finally
+        {
+            await archive.Database.EnsureDeletedAsync();
             await source.Database.EnsureDeletedAsync();
         }
     }
@@ -1186,16 +1227,24 @@ public sealed class DatabaseTests(DatabaseFixture fixture)
     }
 
     /// <summary>Preserves existing bindings and fences and refuses a lossy shared-connection rollback.</summary>
+    /// <param name="historicalAssembly">Whether to use the isolated historical migration assembly.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
-    [Fact]
-    public async Task SharedSsoMigrationPreservesBindingsAndRejectsLossyRollback()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SharedSsoMigrationPreservesBindingsAndRejectsLossyRollback(bool historicalAssembly)
     {
         var connection = new SqlConnectionStringBuilder(fixture.ConnectionString)
         {
             InitialCatalog = $"IdentitySharedSso_{Guid.NewGuid():N}"
         };
         var options = new DbContextOptionsBuilder<IdentityDbContext>()
-            .UseSqlServer(connection.ConnectionString, sql => sql.MigrationsHistoryTable(IdentityDbContext.MigrationsHistoryTable))
+            .UseSqlServer(connection.ConnectionString, sql =>
+            {
+                sql.MigrationsHistoryTable(IdentityDbContext.MigrationsHistoryTable);
+                if (historicalAssembly)
+                    sql.MigrationsAssembly(typeof(HistoricalMigrationsAssembly).Assembly.FullName);
+            })
             .Options;
         await using var db = new IdentityDbContext(options);
         try

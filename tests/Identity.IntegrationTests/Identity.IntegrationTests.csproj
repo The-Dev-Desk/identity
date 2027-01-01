@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Identity.HistoricalMigrations\Identity.HistoricalMigrations.csproj" Aliases="historical" />
     <ProjectReference Include="..\..\src\Identity.Infrastructure\Identity.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Identity.Api\Identity.Api.csproj" />
     <ProjectReference Include="..\..\src\Identity.Worker\Identity.Worker.csproj" Aliases="worker" />
